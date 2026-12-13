@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>文献工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="app-tabstrip">
+    <span class="brand">文献工作台</span>
+    <nav id="topDocTabs" class="doc-tabs" aria-label="工作区">
+      <div class="doc-tab active"><button class="doc-tab-title" aria-current="true" onclick="activateLibraryTab()">文献库</button></div>
+    </nav>
+    <div class="sys-links">
+      <span id="apiStatusText" class="sys-status-text">正在检查 API</span>
+      <button class="text-link-btn" onclick="openPromptsModal()">提示词与工具</button>
+      <button class="text-link-btn" onclick="openApiModal()">API 设置</button>
+    </div>
+  </header>
+
+  <!-- ============================================================
+       第一层视图：文献库（左：领域文件夹栏 | 右：当前文件夹工作区）
+       ============================================================ -->
+  <div id="libraryShell" class="library-shell">
+    <aside class="folder-sidebar">
+      <div class="sidebar-bar">
+        <span class="sidebar-heading">文件夹</span>
+        <button class="btn btn-sm" onclick="openTopicModal(false)">新建</button>
+      </div>
+      <div id="topicList" class="folder-list"></div>
+    </aside>
+
+    <!-- 未建文件夹时的干净引导页 -->
+    <main id="emptyLibraryState" class="folder-stage">
+      <div id="libraryStatus" class="blank-slate" role="status">正在加载文献库…</div>
+      <div id="libraryOnboarding" class="blank-slate" hidden>
+        <span class="eyebrow">文献库</span>
+        <h1>从一个文件夹开始</h1>
+        <p>按研究主题整理论文。创建文件夹后，即可上传 PDF。</p>
+        <button class="btn btn-primary" onclick="openTopicModal(false)">新建第一个文件夹</button>
+      </div>
+    </main>
+
+    <!-- 已选文件夹时的文件夹工作区 -->
+    <main id="activeFolderStage" class="folder-stage" style="display:none;">
+      <div class="stage-header">
+        <div class="stage-folder-header">
+          <div class="stage-folder-info">
+            <span id="folderPath" class="eyebrow"></span>
+            <h1 id="currentFolderTitle" class="stage-folder-title">文件夹</h1>
+            <p id="currentFolderMeta" class="stage-folder-meta"></p>
+          </div>
+          <div class="action-group folder-actions" aria-label="管理当前文件夹" role="group">
+            <button class="btn btn-sm" onclick="openSubFolderModal()">新建子文件夹</button>
+            <button class="btn btn-sm" onclick="openTopicModal(true)">编辑文件夹</button>
+            <button class="btn btn-sm btn-danger-text" onclick="performAction(deleteCurrentTopic, '删除文件夹失败', this)">删除文件夹</button>
+          </div>
+        </div>
+        <nav class="mode-switch" aria-label="文件夹工具">
+          <button class="mode-btn active" data-fmode="list" onclick="switchFolderMode('list')">文献列表</button>
+          <button class="mode-btn" data-fmode="compare" onclick="switchFolderMode('compare')">跨论文对比</button>
+          <button class="mode-btn" data-fmode="folder-qa" onclick="switchFolderMode('folder-qa')">文件夹问答</button>
+        </nav>
+      </div>
+
+      <!-- 文件夹模式 1：Zotero 式文献表格 + 右侧选中项详情栏 -->
+      <section id="fmode-list" class="folder-subview active">
+        <div id="itemsMasterDetail" class="items-master-detail no-selection">
+          <div class="table-pane">
+            <div class="action-bar">
+              <div class="action-group">
+                <button id="pdfUploadBtn" class="btn btn-primary" onclick="document.getElementById('pdfUploadInput').click()">上传 PDF</button>
+                <input id="pdfUploadInput" type="file" accept=".pdf" multiple hidden onchange="handlePdfUpload(event)" />
+                <span id="selectedCountHint" class="selection-count" role="status"></span>
+                <button id="clearSelectionBtn" class="text-link-btn" hidden onclick="clearPaperSelection()">清除勾选</button>
+                <button id="compareSelectedQuickBtn" class="btn" hidden onclick="jumpToCompareSelected()">对比所选</button>
+              </div>
+              <div class="action-group">
+                <input id="paperSearchInput" type="text" aria-label="筛选文献" placeholder="筛选标题、作者、方法" oninput="searchPapers()" />
+              </div>
+            </div>
+
+            <div id="paperTableContainer" class="table-scroll"></div>
+          </div>
+
+          <aside id="paperInspector" class="paper-inspector" style="display:none;">
+            <div class="inspector-header">
+              <strong>文献详情</strong>
+              <button class="text-link-btn" onclick="closeInspector()">收起详情</button>
+            </div>
+            <div id="paperInspectorBody" class="inspector-body"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 文件夹模式 2：跨论文 9 大统一字段对比与实验可比性分析（全宽） -->
+      <section id="fmode-compare" class="folder-subview">
+        <div class="action-bar">
+          <div class="action-group analysis-fields">
+            <label for="compareScopeSelect">对比范围</label>
+            <select id="compareScopeSelect" onchange="updateAnalysisActions()">
+              <option value="topic">当前文件夹全部论文</option>
+              <option value="selected">已勾选的论文</option>
+            </select>
+            <input id="compareFocusInput" type="text" aria-label="对比重点" placeholder="对比重点（可选）" />
+          </div>
+          <button id="compareSubmitBtn" class="btn btn-primary" onclick="runCrossComparison()">生成对比表</button>
+        </div>
+        <p id="compareScopeHint" class="scope-hint"></p>
+        <div id="compareResultArea" class="full-stage-body" aria-live="polite"></div>
+      </section>
+
+      <!-- 文件夹模式 3：文件夹级 RAG 溯源问答 -->
+      <section id="fmode-folder-qa" class="folder-subview">
+        <div class="action-bar">
+          <div class="action-group analysis-fields">
+            <label for="folderQaScopeSelect">检索范围</label>
+            <select id="folderQaScopeSelect" onchange="updateAnalysisActions()">
+              <option value="topic">当前文件夹全部论文</option>
+              <option value="selected">已勾选的论文</option>
+            </select>
+            <input id="folderQaInput" type="text" aria-label="文件夹问答的问题" placeholder="例如：这些论文用了哪些数据集？" onkeydown="if(event.key==='Enter' && !event.isComposing) runFolderQA()" />
+          </div>
+          <button id="folderQaBtn" class="btn btn-primary" onclick="runFolderQA()">提问</button>
+        </div>
+        <p id="folderQaScopeHint" class="scope-hint"></p>
+        <div id="folderQaResultArea" class="full-stage-body" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ============================================================
+       第二层视图：单篇论文精读阅读器（左：PDF 阅读 | 右：总结/翻译/本篇问答）
+       ============================================================ -->
+  <main id="readerShell" class="reader-shell">
+    <header class="reader-heading">
+      <span id="readerFolderName" class="eyebrow"></span>
+      <h1 id="readerTitle"></h1>
+    </header>
+    <!-- 左栏：PDF 在线阅读区 -->
+    <section class="pdf-pane">
+      <div class="pdf-toolbar">
+        <div class="action-group">
+          <div class="mode-switch">
+            <button id="pdfModePageBtn" class="mode-btn active" onclick="setPdfViewMode('page')">分页阅读</button>
+            <button id="pdfModeNativeBtn" class="mode-btn" onclick="setPdfViewMode('native')">原始 PDF</button>
+          </div>
+        </div>
+
+        <div id="pdfPageControls" class="action-group">
+          <button id="readerPrevPage" class="btn btn-sm" onclick="changeReaderPage(-1)">上一页</button>
+          <span style="font-size:12px;color:#52525b;">
+            <input id="readerPageInput" type="number" aria-label="跳转页码" min="1" value="1" onchange="jumpReaderPageInput()" />
+            / <span id="readerTotalPages">1</span> 页
+          </span>
+          <button id="readerNextPage" class="btn btn-sm" onclick="changeReaderPage(1)">下一页</button>
+        </div>
+
+        <div class="action-group">
+          <a id="readerDownloadPdfLink" class="text-link-btn" href="#" target="_blank" rel="noopener">新窗口打开 PDF</a>
+        </div>
+      </div>
+
+      <div id="readerQuoteBar" class="quote-highlight-bar" hidden></div>
+      <div id="pdfPageViewport" class="pdf-viewport">
+        <p id="readerPageNotice" class="notice-bar" hidden></p>
+        <img id="readerPageImg" class="pdf-page-img" alt="论文页面" />
+      </div>
+      <iframe id="pdfNativeFrame" class="pdf-native-frame" title="原始 PDF" hidden></iframe>
+    </section>
+
+    <!-- 右栏：纯粹面向当前单篇论文的三个辅助面板 -->
+    <section class="study-pane">
+      <nav class="sub-nav" aria-label="单篇论文工具">
+        <button class="sub-nav-btn active" data-rsub="summary" onclick="switchReaderSubTab('summary')">摘要与主图</button>
+        <button class="sub-nav-btn" data-rsub="translate" onclick="switchReaderSubTab('translate')">翻译与原文</button>
+        <button class="sub-nav-btn" data-rsub="paper-qa" onclick="switchReaderSubTab('paper-qa')">本篇问答</button>
+      </nav>
+
+      <!-- 单篇子面板 1：核心主图 + 结构化总结 + 9 大统一语义字段 -->
+      <div id="rsub-summary" class="study-body"></div>
+
+      <!-- 单篇子面板 2：选区学术翻译 + 当页文本/公式/图表 -->
+      <div id="rsub-translate" class="study-body" hidden>
+        <div class="section-box">
+          <div class="section-box-header">
+            <label class="section-box-title" for="selectionTranslateInput">待翻译原文</label>
+          </div>
+          <p class="field-hint">可粘贴原文，或在下方选中文本后点击「使用选中文本」。</p>
+          <textarea id="selectionTranslateInput" rows="4" placeholder="粘贴论文中的一段原文"></textarea>
+          <p id="translationSourceHint" class="field-hint" hidden></p>
+          <div class="form-actions">
+            <div class="action-group">
+              <button class="btn" onclick="askSinglePaperAboutSelection()">就此段提问</button>
+              <button id="runTransBtn" class="btn btn-primary" onclick="runSelectionTranslation()">翻译</button>
+            </div>
+          </div>
+          <div id="selectionTranslateResult" class="inline-result" aria-live="polite"></div>
+        </div>
+
+        <div id="readerPageTextPane"></div>
+      </div>
+
+      <!-- 单篇子面板 3：仅针对本篇论文的方法、公式推导与图表问答 -->
+      <div id="rsub-paper-qa" class="study-body" hidden>
+        <div class="section-box">
+          <div class="section-box-header">
+            <label class="section-box-title" for="singlePaperQaInput">针对本篇论文提问</label>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+            <button class="btn btn-sm" onclick="presetSingleQA('请结合模型架构与核心主图，梳理这篇论文的核心方法流程。')">核心方法流程</button>
+            <button class="btn btn-sm" onclick="presetSingleQA('请列出并逐步推导解释本篇论文中的关键数学公式与符号含义。')">关键公式推导</button>
+            <button class="btn btn-sm" onclick="presetSingleQA('请总结本篇论文实验表格中的数据集、对比基线与主要结论。')">实验图表解读</button>
+          </div>
+          <div class="question-form">
+            <input id="singlePaperQaInput" type="text" placeholder="输入关于方法、公式或实验的问题" onkeydown="if(event.key==='Enter' && !event.isComposing) runSinglePaperQA()" />
+            <button id="singlePaperQaBtn" class="btn btn-primary" onclick="runSinglePaperQA()">发送</button>
+          </div>
+        </div>
+        <div id="singlePaperQaResult" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 弹窗 1：个人 API Key 设置 -->
+  <dialog id="apiModal" class="modal-backdrop" aria-labelledby="apiModalTitle">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="apiModalTitle" class="modal-title">个人 API 密钥设置</h3>
+        <button class="btn btn-sm" onclick="closeModal('apiModal')">关闭</button>
+      </div>
+      <div class="notice-bar">
+        密钥仅保存在你当前浏览器的本地存储中，每次请求时动态透传，不写入服务端配置文件，也不会与其他用户共享。
+      </div>
+      <div class="form-stack">
+        <div class="form-field">
+          <label for="cfgApiKey">API Key (DASHSCOPE_API_KEY)</label>
+          <input id="cfgApiKey" type="password" placeholder="sk-..." />
+          <small id="cfgCurrentKeyHint" style="color:#71717a;font-size:11.5px;"></small>
+        </div>
+        <div class="form-field">
+          <label for="cfgOpenaiBaseUrl">OpenAI 兼容接口地址（VLM 与 LLM）</label>
+          <input id="cfgOpenaiBaseUrl" type="text" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="form-field">
+            <label for="cfgVlmModel">VLM 模型名称</label>
+            <input id="cfgVlmModel" type="text" />
+          </div>
+          <div class="form-field">
+            <label for="cfgLlmModel">LLM 模型名称</label>
+            <input id="cfgLlmModel" type="text" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="cfgDashscopeUrl">DashScope Embedding 接口地址</label>
+          <input id="cfgDashscopeUrl" type="text" />
+        </div>
+        <div class="form-field">
+          <label for="cfgEmbModel">Embedding 模型名称</label>
+          <input id="cfgEmbModel" type="text" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-danger-text" style="margin-right:auto;" onclick="clearUserApiKey()">清除本地密钥</button>
+        <button class="btn" onclick="performAction(verifyUserApiKeyOnline, '校验失败', this)">测试连通性</button>
+        <button class="btn btn-primary" onclick="performAction(saveUserApiSettings, '保存失败', this)">保存</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 弹窗 2：新建 / 编辑文件夹 -->
+  <dialog id="topicModal" class="modal-backdrop" aria-labelledby="topicModalTitle">
+    <form class="modal-box" onsubmit="event.preventDefault(); performAction(submitTopicForm, '保存文件夹失败', el('saveTopicBtn'))">
+      <div class="modal-header">
+        <h3 id="topicModalTitle" class="modal-title">新建文件夹</h3>
+        <button type="button" class="btn btn-sm" onclick="closeModal('topicModal')">关闭</button>
+      </div>
+      <div class="form-stack">
+        <div class="form-field">
+          <label for="topicNameInput">文件夹名称</label>
+          <input id="topicNameInput" type="text" maxlength="120" placeholder="例如：Agent Memory" autofocus />
+        </div>
+        <div class="form-field">
+          <label for="topicFocusInput">研究主题备注（可选）</label>
+          <input id="topicFocusInput" type="text" placeholder="例如：长上下文记忆组织、检索与更新策略" />
+        </div>
+        <div class="form-field">
+          <label for="topicDescInput">说明（可选）</label>
+          <textarea id="topicDescInput" rows="3"></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" onclick="closeModal('topicModal')">取消</button>
+        <button id="saveTopicBtn" type="submit" class="btn btn-primary">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 弹窗 3：查看 6 个提示词与 6 个工具 -->
+  <dialog id="promptsModal" class="modal-backdrop" aria-labelledby="promptsModalTitle">
+    <div class="modal-box" style="width:720px;">
+      <div class="modal-header">
+        <h3 id="promptsModalTitle" class="modal-title">提示词与工具</h3>
+        <button class="btn btn-sm" onclick="closeModal('promptsModal')">关闭</button>
+      </div>
+      <div id="promptsCatalogBody"></div>
+    </div>
+  </dialog>
+
+  <!-- 弹窗 4：图片放大预览 -->
+  <dialog id="imgLightboxModal" class="modal-backdrop" aria-labelledby="lightboxTitle">
+    <div class="modal-box" style="width:min(88vw, 1100px);text-align:center;">
+      <div class="modal-header">
+        <h3 id="lightboxTitle" class="modal-title">图片预览</h3>
+        <button class="btn btn-sm" onclick="closeModal('imgLightboxModal')">关闭</button>
+      </div>
+      <img id="lightboxImg" style="max-width:100%;max-height:76vh;object-fit:contain;border:1px solid #e4e4e7;" alt="预览图" />
+    </div>
+  </dialog>
+
+  <!-- 弹窗 5：移动论文到其他文件夹 -->
+  <dialog id="movePaperModal" class="modal-backdrop" aria-labelledby="movePaperModalTitle">
+    <div class="modal-box" style="width:400px;">
+      <div class="modal-header">
+        <h3 id="movePaperModalTitle" class="modal-title">移动论文</h3>
+        <button class="btn btn-sm" onclick="closeModal('movePaperModal')">关闭</button>
+      </div>
+      <div class="form-field">
+        <label for="moveTargetFolderSelect">目标文件夹</label>
+        <select id="moveTargetFolderSelect"></select>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('movePaperModal')">取消</button>
+        <button class="btn btn-primary" onclick="performAction(confirmMovePaper, '移动论文失败', this)">移动</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
