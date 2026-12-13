@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+
+# Runtime storage
+storage/*
+!storage/pdfs/
+!storage/pages/
+storage/pdfs/*
+storage/pages/*
+!storage/pdfs/.gitkeep
+!storage/pages/.gitkeep
+
+# Temporary files
+*.log
+~$*
+.DS_Store
+Thumbs.db
+!storage/research_platform.db
