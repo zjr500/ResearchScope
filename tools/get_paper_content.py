@@ -39,14 +39,17 @@ def get_paper_content(
             sec_texts = [
                 blk.get("content", "")
                 for blk in blocks
-                if kw_low in str(blk.get("section") or "").lower() or kw_low in str(blk.get("content") or "")[:60].lower()
+                if blk.get("block_type") not in {"rotated_text", "figure_text"} and any(
+                    kw_low in str(section).lower()
+                    for section in (blk.get("section_path") or [blk.get("section") or ""])
+                )
             ]
             if sec_texts:
                 matched_segments.append(
                     {
                         "page": pno,
                         "section": section_keyword,
-                        "content": "\n".join(sec_texts)[:2400],
+                        "content": "\n".join(sec_texts),
                     }
                 )
         else:
@@ -54,12 +57,12 @@ def get_paper_content(
                 {
                     "page": pno,
                     "section": f"Page {pno}",
-                    "content": (pg["vlm_markdown"] or "")[:2000],
+                    "content": pg["vlm_markdown"] or "",
                 }
             )
 
     return {
         "paper_id": paper_id,
         "paper_title": p_row["title"],
-        "segments": matched_segments[:8],
+        "segments": matched_segments,
     }

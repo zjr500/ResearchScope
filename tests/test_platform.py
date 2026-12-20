@@ -1,4 +1,5 @@
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 import json
 import pymupdf as fitz
@@ -9,6 +10,8 @@ from app.config import settings
 from app.database import db_session, init_db
 from app.main import app
 from app.services.verifier import verify_citations_and_answer
+from tools.get_paper_content import get_paper_content
+from tools.get_paper_element import get_paper_element
 
 
 def _make_sample_pdf_bytes(title: str, method_name: str, dataset_name: str, metric_text: str) -> bytes:
@@ -242,10 +245,166 @@ def test_end_to_end_without_api_key_and_graph_sync(isolated_client: TestClient):
     assert [p["id"] for p in f2_papers] == [paper_b_id]
 
 
-def test_real_api_invocation_format_with_mocked_sdk(isolated_client: TestClient, monkeypatch):
+def test_local_sections_survive_page_breaks_and_filter_by_section_only(isolated_client: TestClient):
+    with fitz.open() as doc:
+        first = doc.new_page()
+        first.insert_text((60, 30), "PARSER STUDY", fontsize=9)
+        first.insert_text((60, 75), "Reliable Parser Study", fontsize=17)
+        first.insert_text((60, 120), "Abstract", fontsize=12)
+        abstract = "We propose a layout parser based on deterministic geometry."
+        first.insert_text((60, 145), abstract, fontsize=10)
+        first.insert_text((60, 210), "1 Introduction", fontsize=12)
+        first.insert_text((60, 235), "An abstract syntax tree is unrelated to the paper summary.", fontsize=10)
+        first.insert_text((60, 300), "2 Method", fontsize=12)
+        first.insert_text((60, 325), "Our method orders paragraphs by their coordinates.", fontsize=10)
+        first.insert_text((290, 820), "1", fontsize=10)
+        second = doc.new_page()
+        second.insert_text((60, 30), "PARSER STUDY", fontsize=9)
+        continuation = "Continuation explains how the method handles page breaks."
+        second.insert_text((60, 80), continuation, fontsize=10)
+        second.insert_text((60, 180), "2.1 Geometry", fontsize=12)
+        second.insert_text((60, 205), "Coordinates identify the column gutter and reading order.", fontsize=10)
+        second.insert_text((60, 300), "3 Results", fontsize=12)
+        second.insert_text((60, 325), "Accuracy improves on the benchmark dataset.", fontsize=10)
+        second.insert_text((290, 820), "2", fontsize=10)
+        pdf_bytes = doc.tobytes()
+
+    topic = isolated_client.post("/api/topics", json={"name": "Layout regression"}).json()
+    response = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(topic["id"]), "auto_parse": "true", "sync_parse": "true"},
+        files={"file": ("layout.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert response.status_code == HTTPStatus.OK
+    paper = response.json()["paper"]
+    paper_id = paper["id"]
+    assert paper["parse_status"] == "completed"
+    assert paper["abstract"] == abstract
+    abstract_segments = get_paper_content([paper_id], paper_id, section_keyword="abstract")["segments"]
+    assert len(abstract_segments) == 1
+    assert abstract_segments[0]["content"] == "Abstract\n" + abstract
+    method_segments = get_paper_content([paper_id], paper_id, section_keyword="method")["segments"]
+    assert [segment["page"] for segment in method_segments] == [1, 2]
+    assert continuation in method_segments[1]["content"]
+    assert "Coordinates identify" in method_segments[1]["content"]
+    assert "Accuracy improves" not in method_segments[1]["content"]
+    with db_session() as conn:
+        page_rows = conn.execute(
+            "SELECT layout_blocks_json FROM paper_pages WHERE paper_id = ? ORDER BY page_num", (paper_id,),
+        ).fetchall()
+        chunk_rows = conn.execute(
+            "SELECT section, content FROM paper_chunks WHERE paper_id = ?", (paper_id,),
+        ).fetchall()
+    blocks = [block for row in page_rows for block in json.loads(row["layout_blocks_json"])]
+    assert all(block["content"] != "PARSER STUDY" for block in blocks)
+    assert next(block for block in blocks if block["content"] == continuation)["section"] == "2 Method"
+    assert all("An abstract syntax tree" not in row["content"] for row in chunk_rows if row["section"] == "Abstract")
+
+
+def test_reparse_clears_stale_abstract_if_source_has_no_abstract(isolated_client: TestClient):
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((60, 65), "No Abstract Study", fontsize=17)
+        page.insert_text((60, 110), "1 Introduction", fontsize=12)
+        page.insert_text((60, 135), "This paper proposes an abstract syntax parser.", fontsize=10)
+        pdf_bytes = doc.tobytes()
+    topic = isolated_client.post("/api/topics", json={"name": "Reparse regression"}).json()
+    uploaded = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(topic["id"]), "auto_parse": "false"},
+        files={"file": ("no_abstract.pdf", pdf_bytes, "application/pdf")},
+    ).json()
+    paper_id = uploaded["paper"]["id"]
+    with db_session() as conn:
+        conn.execute("UPDATE papers SET abstract = 'Stale copyright notice', year = '2023' WHERE id = ?", (paper_id,))
+    response = isolated_client.post(f"/api/papers/{paper_id}/parse?sync=true")
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["paper"]["abstract"] == ""
+    assert response.json()["paper"]["year"] == ""
+    assert isolated_client.get(f"/api/papers/{paper_id}").json()["abstract"] == ""
+
+
+def test_real_paper_local_pipeline_preserves_sections_tables_and_uncertainty(isolated_client, monkeypatch):
+    source = Path(__file__).resolve().parent.parent / "attention is all you need.pdf"
+    monkeypatch.setattr(settings, "pdf_render_dpi", 72)
+    monkeypatch.setattr(settings, "main_figure_dpi", 96)
+    topic = isolated_client.post("/api/topics", json={"name": "Real PDF layout"}).json()
+    response = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(topic["id"]), "auto_parse": "true", "sync_parse": "true"},
+        files={"file": (source.name, source.read_bytes(), "application/pdf")},
+    )
+    assert response.status_code == HTTPStatus.OK
+    paper = response.json()["paper"]
+    paper_id = paper["id"]
+    assert paper["parse_status"] == "completed"
+    assert paper["parse_mode"] == "fallback_no_key"
+    assert paper["year"] == "2017"
+    assert len(paper["abstract"]) == 1139
+    assert "English-to-" in paper["abstract"] and "English- to" not in paper["abstract"]
+    assert paper["abstract"].startswith("The dominant sequence transduction models")
+    assert "Provided proper attribution" not in paper["abstract"]
+    assert "28.4 BLEU" not in paper["structured"]["research_problem"]
+    assert "Transformer" in paper["structured"]["core_method"]
+    assert paper["structured"]["limitations"] == "未报告"
+
+    all_pages = get_paper_content([paper_id], paper_id)["segments"]
+    assert len(all_pages) == 15
+    assert len(all_pages[7]["content"]) > 2000
+    architecture_pages = get_paper_content([paper_id], paper_id, section_keyword="Model Architecture")["segments"]
+    fifth_page = next(segment["content"] for segment in architecture_pages if segment["page"] == 5)
+    assert len(fifth_page) > 2400
+    assert "3.4 Embeddings and Softmax" in fifth_page
+    conclusion = get_paper_content([paper_id], paper_id, section_keyword="Conclusion")["segments"][0]["content"]
+    assert "Acknowledgements" not in conclusion
+
+    tables = get_paper_element([paper_id], paper_id, element_type="table", page_num=8)["figures_and_tables"]
+    assert len(tables) == 1
+    assert tables[0]["label"] == "Table 2"
+    assert tables[0]["section"] == "6.1 Machine Translation"
+    assert tables[0]["section_status"] == "referenced"
+    assert tables[0]["extraction_status"] == "needs_review"
+    assert "28.4" in str(tables[0]["rows"]) and "41.8" in str(tables[0]["rows"])
+    assert any("Transformer (big)" in line and "28.4" in line and "41.8" in line for line in tables[0]["text_lines"])
+    regularization = get_paper_content([paper_id], paper_id, section_keyword="5.4")["segments"]
+    assert all("Table 2:" not in segment["content"] for segment in regularization)
+    results = get_paper_content([paper_id], paper_id, section_keyword="6.1")["segments"]
+    assert any("Table 2:" in segment["content"] for segment in results)
+    assert get_paper_element([paper_id], paper_id, element_type="table", page_num=6)["figures_and_tables"][0]["section"] == "4 Why Self-Attention"
+    assert get_paper_element([paper_id], paper_id, element_type="table", page_num=10)["figures_and_tables"][0]["section"] == "6.3 English Constituency Parsing"
+    assert get_paper_element([paper_id], paper_id, element_type="figure", page_num=3)["figures_and_tables"][0]["section"] == "3 Model Architecture"
+
+    formulas = get_paper_element([paper_id], paper_id, element_type="formula", page_num=4)["formulas"]
+    assert len(formulas) == 1
+    assert formulas[0]["latex"] == "" and formulas[0]["status"] == "needs_review"
+    assert all(part in formulas[0]["raw_text"] for part in ("Attention", "softmax", "√", ")V"))
+    assert len(formulas[0]["bbox"]) == 4
+    figure_two = get_paper_element([paper_id], paper_id, element_type="figure", page_num=4)["figures_and_tables"][0]
+    assert figure_two["section"] == "3.2 Attention"
+    assert figure_two["section_status"] == "referenced_ancestor"
+    assert "Scaled Dot-Product Attention" in figure_two["figure_text"][0]["content"]
+    attention = get_paper_content([paper_id], paper_id, section_keyword="3.2")["segments"]
+    fourth_page = next(segment["content"] for segment in attention if segment["page"] == 4)
+    assert not fourth_page.startswith("Scaled Dot-Product Attention Multi-Head Attention")
+    appendix = get_paper_content([paper_id], paper_id, section_keyword="Attention Visualizations")["segments"]
+    assert [segment["page"] for segment in appendix] == [13, 14, 15]
+    assert "registration\nAmerican" not in appendix[0]["content"]
+    figure = get_paper_element([paper_id], paper_id, element_type="figure", page_num=13)["figures_and_tables"][0]
+    assert figure["label"] == "Figure 3" and len(figure["rotated_text"]) > 50
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT section, content FROM paper_chunks WHERE paper_id = ? AND page_num = 8", (paper_id,),
+        ).fetchall()
+    assert all("Table 2:" not in row["content"] for row in rows if "5.4 Regularization" in row["section"])
+    assert any("6.1 Machine Translation" in row["section"] and "Table 2:" in row["content"] for row in rows)
+
+
+@pytest.mark.parametrize("vlm_pages", [15, 0])
+def test_real_api_invocation_format_with_mocked_sdk(isolated_client: TestClient, monkeypatch, vlm_pages):
     """验证用户通过请求头 X-User-Api-Key 传入个人 Key 时，严格按 OpenAI(deepseek-v4.1-flash-1017) 与 dashscope(qwen3.7-text-embedding) 调用且不污染全局配置。"""
     captured_openai_calls = []
     captured_dashscope_calls = []
+    monkeypatch.setattr(settings, "max_vlm_pages_per_paper", vlm_pages)
 
     class FakeCompletions:
         def create(self, **kwargs):
@@ -342,14 +501,22 @@ def test_real_api_invocation_format_with_mocked_sdk(isolated_client: TestClient,
     assert resp["paper"]["structured"]["core_method"] == "VLM-Parsed-Method"
     assert resp["paper"]["structured"]["limitations"] == "未报告"
     assert resp["paper"]["main_figure"]["has_main_figure"] is True
+    assert resp["paper"]["abstract"].startswith("This paper addresses the challenge")
+    assert resp["paper"]["abstract"] != "Summary"
 
     # 验证 VLM 调用严格使用了 deepseek-v4.1-flash-1017 且包含 image_url + text
-    vlm_call = captured_openai_calls[0]
-    assert vlm_call["model"] == "deepseek-v4.1-flash-1017"
-    msg_parts = vlm_call["messages"][-1]["content"]
-    assert msg_parts[0]["type"] == "image_url"
-    assert msg_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
-    assert msg_parts[1]["type"] == "text"
+    vlm_calls = [
+        call for call in captured_openai_calls
+        if isinstance(call["messages"][-1]["content"], list)
+    ]
+    assert len(vlm_calls) == (2 if vlm_pages else 0)
+    if vlm_pages:
+        vlm_call = vlm_calls[0]
+        assert vlm_call["model"] == "deepseek-v4.1-flash-1017"
+        msg_parts = vlm_call["messages"][-1]["content"]
+        assert msg_parts[0]["type"] == "image_url"
+        assert msg_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert msg_parts[1]["type"] == "text"
 
     # 验证 DashScope Embedding 严格使用了 qwen3.7-text-embedding 且携带了当前用户的 Key
     assert len(captured_dashscope_calls) >= 1
@@ -407,3 +574,226 @@ def test_citation_verifier_catches_out_of_scope_and_invalid_page(isolated_client
     assert report["summary"]["verified_count"] == 1
     assert report["summary"]["out_of_scope_count"] == 1
     assert report["summary"]["invalid_count"] == 1
+
+
+def test_unified_notes_crop_highlights_and_notes_rag(isolated_client: TestClient):
+    """验证四种来源统一个人笔记、按专题/标题/内容检索、矩形框选裁剪、页面高亮及基于笔记的 RAG 问答。"""
+    t1 = isolated_client.post("/api/topics", json={"name": "强化学习专题"}).json()
+    t2 = isolated_client.post("/api/topics", json={"name": "模型压缩专题"}).json()
+
+    pdf_grpo = _make_sample_pdf_bytes("GRPO Optimization", "GRPO", "GSM8K", "Pass@1")
+    pdf_ppo = _make_sample_pdf_bytes("PPO Policy Baseline", "PPO", "GSM8K", "Pass@1")
+
+    p_grpo = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(t1["id"]), "sync_parse": "true"},
+        files={"file": ("grpo.pdf", pdf_grpo, "application/pdf")},
+    ).json()["paper"]
+    p_ppo = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(t1["id"]), "sync_parse": "true"},
+        files={"file": ("ppo.pdf", pdf_ppo, "application/pdf")},
+    ).json()["paper"]
+
+    # 0.1 校验 PDF.js 模块在 Windows 下返回正确的 JavaScript MIME 类型
+    mjs_res = isolated_client.get("/static/vendor/pdfjs/pdf.min.mjs")
+    assert mjs_res.status_code == HTTPStatus.OK
+    assert "javascript" in mjs_res.headers["content-type"]
+
+    # 1. 矩形框选裁剪 PDF 区域并执行区域讲解/翻译
+    crop_res = isolated_client.post(
+        f"/api/papers/{p_grpo['id']}/crop",
+        json={"page_num": 1, "bbox_1000": [220, 60, 520, 540]},
+    )
+    assert crop_res.status_code == HTTPStatus.OK
+    crop_data = crop_res.json()
+    assert crop_data["image_url"].startswith("/api/crops/")
+    assert "GRPO" in crop_data["extracted_text"]
+
+    img_res = isolated_client.get(crop_data["image_url"])
+    assert img_res.status_code == HTTPStatus.OK
+    assert img_res.headers["content-type"] == "image/png"
+
+    explain_res = isolated_client.post(
+        "/api/reading/region-action",
+        json={
+            "paper_id": p_grpo["id"],
+            "page_num": 1,
+            "bbox_1000": [220, 60, 520, 540],
+            "action": "explain",
+        },
+    )
+    assert explain_res.status_code == HTTPStatus.OK
+    assert f"[P{p_grpo['id']}-p.1]" in explain_res.json()["answer_markdown"]
+
+    # 2. PDF 页面高亮持久化与删除
+    hl = isolated_client.post(
+        f"/api/papers/{p_grpo['id']}/highlights",
+        json={
+            "page_num": 1,
+            "selection_mode": "text",
+            "selected_text": "We propose GRPO",
+            "rects": [[0.12, 0.30, 0.36, 0.04]],
+        },
+    )
+    assert hl.status_code == HTTPStatus.OK
+    hl_id = hl.json()["id"]
+    detail_with_hl = isolated_client.get(f"/api/papers/{p_grpo['id']}").json()
+    assert any(item["id"] == hl_id for item in detail_with_hl["highlights"])
+    assert isolated_client.delete(f"/api/highlights/{hl_id}").status_code == HTTPStatus.OK
+
+    # 3. 四种笔记来源（manual / selection / qa / comparison）统一存储与更新
+    n_manual = isolated_client.post(
+        "/api/notes",
+        json={
+            "title": "GRPO 的核心优化机制",
+            "content_markdown": "GRPO 通过组内相对奖励估计优势，减少对独立价值模型的依赖。",
+            "source_type": "manual",
+            "topic_id": t1["id"],
+            "paper_id": p_grpo["id"],
+            "page_num": 1,
+            "tags": ["优势估计", "强化学习"],
+        },
+    ).json()
+    assert n_manual["source_type"] == "manual"
+    assert n_manual["page_num"] == 1
+
+    n_sel = isolated_client.post(
+        "/api/notes",
+        json={
+            "source_type": "selection",
+            "selection_mode": "rect",
+            "paper_id": p_grpo["id"],
+            "page_num": 1,
+            "selected_text": crop_data["extracted_text"],
+            "crop_image_url": crop_data["image_url"],
+            "bbox_1000": [220, 60, 520, 540],
+        },
+    ).json()
+    assert n_sel["topic_id"] == t1["id"]
+    assert n_sel["crop_image_url"] == crop_data["image_url"]
+    assert crop_data["image_url"] in n_sel["content_markdown"]
+
+    n_qa = isolated_client.post(
+        "/api/notes",
+        json={
+            "title": "组内奖励缺乏差异的问题",
+            "question": "当组内奖励一致时会有什么问题？",
+            "content_markdown": "当组内采样回答奖励一致时，归一化优势可能退化为零。",
+            "source_type": "qa",
+            "topic_id": t1["id"],
+            "paper_id": p_grpo["id"],
+            "page_num": 2,
+            "citations": [{"paper_id": p_grpo["id"], "page": 2, "quote": "frequent memory consolidation increases token cost"}],
+        },
+    ).json()
+
+    n_cmp = isolated_client.post(
+        "/api/notes",
+        json={
+            "title": "PPO 与 GRPO 方法对比",
+            "content_markdown": "| 论文 | 方法 |\n| --- | --- |\n| PPO | 独立价值网络 |\n| GRPO | 组内相对奖励 |",
+            "source_type": "comparison",
+            "topic_id": t1["id"],
+            "paper_ids": [p_grpo["id"], p_ppo["id"]],
+        },
+    ).json()
+    assert len(n_cmp["linked_papers"]) == 2
+
+    # 编辑与按专题、标题、内容、来源检索
+    updated_manual = isolated_client.put(
+        f"/api/notes/{n_manual['id']}",
+        json={"content_markdown": "GRPO 通过组内相对奖励估计优势，无需独立 Critic 价值网络。", "tags": ["Critic-free"]},
+    ).json()
+    assert "Critic-free" in updated_manual["tags"]
+
+    by_kw = isolated_client.get("/api/notes", params={"topic_id": t1["id"], "keyword": "Critic-free"}).json()
+    assert [n["id"] for n in by_kw] == [n_manual["id"]]
+
+    by_source = isolated_client.get("/api/notes", params={"source_type": "comparison"}).json()
+    assert [n["id"] for n in by_source] == [n_cmp["id"]]
+
+    by_other_topic = isolated_client.get("/api/notes", params={"topic_id": t2["id"]}).json()
+    assert by_other_topic == []
+
+    # 4. 基于个人笔记进行 RAG 问答
+    notes_qa = isolated_client.post(
+        "/api/notes/qa",
+        json={
+            "question": "GRPO 相比独立 Critic 价值网络有什么优化机制与奖励退化问题？",
+            "topic_id": t1["id"],
+            "include_paper_evidence": True,
+        },
+    )
+    assert notes_qa.status_code == HTTPStatus.OK
+    nqa_data = notes_qa.json()
+    matched_ids = {n["id"] for n in nqa_data["matched_notes"]}
+    assert n_manual["id"] in matched_ids or n_qa["id"] in matched_ids
+    assert len(nqa_data["citations"]) >= 1
+
+    # 删除单条笔记校验
+    assert isolated_client.delete(f"/api/notes/{n_sel['id']}").status_code == HTTPStatus.OK
+    remaining_ids = {n["id"] for n in isolated_client.get("/api/notes").json()}
+    assert n_sel["id"] not in remaining_ids
+
+
+def test_six_prompts_contracts_and_placeholder_rendering(isolated_client: TestClient):
+    """验证优化后的 6 个提示词职责边界清晰、占位符完整替换且双语翻译/多轮上下文契约正常。"""
+    from app.prompts import get_prompt_catalog, load_prompt_md
+
+    catalog = get_prompt_catalog()
+    assert len(catalog) == 6
+    by_id = {item["id"]: item["content"] for item in catalog}
+
+    # 1. base_system_prompt 仅包含通用规范，不混入具体翻译或七步讲解流程
+    assert "论文原文事实" in by_id["base_system_prompt"]
+    assert "模型分析推断" in by_id["base_system_prompt"]
+    assert "外部背景知识" in by_id["base_system_prompt"]
+
+    # 2. 校验各提示词在传入标准参数后无残留未替换占位符 [[...]]
+    rendered_samples = [
+        load_prompt_md("base_system_prompt.md"),
+        load_prompt_md(
+            "orchestrator.md",
+            {
+                "FOLDER_NAME": "强化学习",
+                "SCOPE_TYPE": "topic",
+                "FOCUS_CONTEXT": "paper_ids=[1], focus_page=2",
+                "FOLDER_PAPERS_BRIEF": "- [P1] 《GRPO》",
+                "USER_QUERY": "这篇论文的公式怎么推导？",
+            },
+        ),
+        load_prompt_md(
+            "academic_translation.md",
+            {
+                "PAPER_CONTEXT": "《GRPO》 第 2 页",
+                "TARGET_LANG": "中英双语对照",
+                "SELECTED_TEXT": "Reinforcement learning with relative rewards.",
+            },
+        ),
+        load_prompt_md("paper_summary.md", {"PAPER_PAGES_CONTENT": "=== [Page 1] ===\nSample text."}),
+        load_prompt_md(
+            "paper_qa.md",
+            {"USER_QUERY": "请讲解核心方法", "TOOL_EVIDENCE_CONTEXT": "[P1-p.1] Sample evidence"},
+        ),
+        load_prompt_md(
+            "multi_paper_analysis.md",
+            {
+                "FOCUS_ASPECT": "方法与实验对比",
+                "ALL_STRUCTURED_PAYLOAD": "[]",
+                "EXTRA_CHUNKS_PAYLOAD": "无",
+            },
+        ),
+    ]
+    for text in rendered_samples:
+        assert "[[" not in text and "]]" not in text
+
+    # 3. 验证翻译接口支持 target_lang=bilingual
+    tr_bi = isolated_client.post(
+        "/api/reading/translate",
+        json={"text": "Policy optimization in reinforcement learning.", "target_lang": "bilingual"},
+    )
+    assert tr_bi.status_code == HTTPStatus.OK
+    assert "中英双语对照" in tr_bi.json()["translation"]
+
+
