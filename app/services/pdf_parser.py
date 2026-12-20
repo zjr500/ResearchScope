@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -43,95 +44,478 @@ def compute_sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _extract_ordered_blocks_pymupdf(page: fitz.Page) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """
-    从 PyMuPDF 提取底层文本块，针对学术双栏排版按分栏规则排序，作为 VLM 的辅助输入及无 API Key 时的保底版面解析。
-    """
-    rect = page.rect
-    mid_x = rect.width / 2.0
-    raw_blocks = page.get_text("blocks")  # (x0, y0, x1, y1, text, block_no, block_type)
+_STRONG_SECTION_NAMES = (
+    "abstract|references|bibliography|acknowledg(?:e)?ments?|keywords|index terms|"
+    "limitations?|appendix|摘要|摘 要|参考文献|致谢|关键词|局限性|附录"
+)
+_WEAK_SECTION_NAMES = (
+    "introduction|background|related works?|methods?|methodology|"
+    "experiments?|results?|discussion|conclusions?|"
+    "引言|绪论|相关工作|方法|实验|结果|讨论|结论"
+)
+_SECTION_NAMES = f"{_STRONG_SECTION_NAMES}|{_WEAK_SECTION_NAMES}"
+_CAPTION_PATTERN = re.compile(r"^(figure|fig\.|table|tab\.|图|表)\s*\d+\s*[:.：\-—]", re.IGNORECASE)
+_COPYRIGHT_FOOTER_PATTERN = re.compile(
+    r"(?:proceedings of the|copyright\s+(?:©\s*)?(?:19|20)\d{2}|©\s*(?:19|20)\d{2}|"
+    r"\bpmlr\s+\d+|arxiv:\d{4}\.\d+|preprint\.\s*under review)",
+    re.IGNORECASE,
+)
+_LIST_ITEM_VERB_START = re.compile(
+    r"^(?:read|identify|write|do\s+not|are\s+all|are\s+the|are\s+there|"
+    r"include|explore|add|remove|modify|avoid|encourage|brainstorm|"
+    r"detail|develop|restructure|ensure|verify|check|use|keep|make|given)\b",
+    re.IGNORECASE,
+)
+_INCOMPLETE_HEADING_END = re.compile(
+    r"(?:,\s*$|\b(?:or|and|the|a|an|in|of|to|for|with|on|at|by|from)\s*$)",
+    re.IGNORECASE,
+)
+_COMPOUND_RIGHT_WORDS = {
+    "term", "based", "level", "stage", "step", "turn", "shot", "time", "scale", "range",
+    "grain", "grained", "wise", "free", "aware", "driven", "guided", "aligned", "oriented",
+    "specific", "agnostic", "augmented", "enhanced", "efficient", "centric", "style", "like",
+    "only", "to", "of", "in", "by", "for", "and", "or", "end", "agent", "agents", "task",
+    "tasks", "memory", "model", "models", "attention", "context", "horizon", "world", "line",
+    "depth", "width", "length", "size", "cost", "rate", "score", "head", "layer", "view",
+    "hop", "round", "doc", "text", "code", "set", "box", "way", "fold", "out", "up", "down",
+}
+_COMPOUND_LEFT_WORDS = {
+    "self", "multi", "cross", "long", "short", "high", "low", "fine", "zero", "few",
+    "one", "two", "three", "end", "real", "open", "full", "well", "all", "non",
+    "llm", "gpt", "rl", "qa", "nl", "step", "task", "token", "rule", "unit", "case",
+}
 
-    text_items = []
-    for b in raw_blocks:
-        if len(b) >= 7 and b[6] == 0:
-            txt = (b[4] or "").strip()
-            if txt:
-                x0, y0, x1, y1 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
-                # 判断通栏、左栏、右栏
-                width = x1 - x0
-                if width > rect.width * 0.62:
-                    col_group = 0 if y0 < rect.height * 0.25 else 3
-                    pos_label = "通栏区域"
-                elif (x0 + x1) / 2.0 < mid_x:
-                    col_group = 1
-                    pos_label = "左栏"
-                else:
-                    col_group = 2
-                    pos_label = "右栏"
-                text_items.append((col_group, round(y0, 1), round(x0, 1), txt, pos_label))
 
-    text_items.sort(key=lambda item: (item[0], item[1], item[2]))
+def _clean_block_text(text: str) -> str:
+    """还原英文跨行断词连字符并规范化空白，同时保留常见复合词连字符。"""
+    def _join_hyphen(match: re.Match[str]) -> str:
+        left, right = match.group(1), match.group(2)
+        if right.lower() in _COMPOUND_RIGHT_WORDS or (left.lower() in _COMPOUND_LEFT_WORDS and len(right) >= 2):
+            return f"{left}-{right}"
+        return f"{left}{right}"
+
+    cleaned = re.sub(r"([A-Za-z]{2,})-\s*\n\s*([a-z]{2,})", _join_hyphen, text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _section_name(section: str) -> str:
+    return re.sub(r"^(?:\d+(?:\.\d+)*\.?|[IVXLCDM]+\.|[A-Z](?:\.\d+)*\.?)\s+", "", section).strip().lower()
+
+
+def _heading_text(text: str, size: float, bold: bool, body_size: float) -> str | None:
+    text = re.sub(r"\s+", " ", text).strip()
+    if re.fullmatch(_STRONG_SECTION_NAMES, text, re.IGNORECASE):
+        if size >= body_size * 0.95 and (not text[0].isascii() or text[0].isupper()):
+            return text
+        return None
+    if re.fullmatch(_WEAK_SECTION_NAMES, text, re.IGNORECASE):
+        if (bold or size >= body_size * 1.05) and (not text[0].isascii() or text[0].isupper()):
+            return text
+        return None
+    # 支持标准数字编号、罗马数字、以及带/不带句号的附录编号（如 A, A.1, A.2.1）
+    numbered = re.match(
+        r"^(?:(?:\d{1,2}(?:\.\d{1,2})*\.?|[IVXLCDM]+\.|[A-Z](?:\.\d{1,2})+\.?|[A-Z]\.)\s+|[一二三四五六七八九十]+[、.．])"
+        r"([A-Za-z\u4e00-\u9fff].*)$", text,
+    )
+    if numbered and len(text) <= 120 and not re.search(r"[。;；!?？]|\.\s|[.:：]$", numbered[1]):
+        body = numbered[1].strip()
+        if _INCOMPLETE_HEADING_END.search(body) or _LIST_ITEM_VERB_START.match(body):
+            return None
+        if bold or size > body_size * 1.04:
+            return text
+        # 兼容无加粗同字号但明确属于标准章节名的情形（如纯文本 PDF 中的 "1 Introduction"）
+        if re.fullmatch(_SECTION_NAMES, body, re.IGNORECASE) and (not body[0].isascii() or body[0].isupper()):
+            return text
+        return None
+    # 单独兼容 ACL/EMNLP 风格无句号一级附录标题（如 "A Implementation Details"），要求字号明显大于正文且首字母大写
+    appendix_single = re.match(r"^([A-Z])\s+([A-Z][A-Za-z0-9\-/,:&\s]{2,80})$", text)
+    if (
+        appendix_single
+        and (size >= body_size * 1.08 or (bold and size >= body_size * 1.02))
+        and not re.search(r"[。;；!?？]|\.\s|[.:：]$", appendix_single[2])
+        and not _INCOMPLETE_HEADING_END.search(appendix_single[2])
+        and not _LIST_ITEM_VERB_START.match(appendix_single[2])
+        and len(appendix_single[2].split()) <= 10
+    ):
+        return text
+    return None
+
+
+def _detect_running_matter(doc: fitz.Document) -> set[str]:
+    occurrences: Counter[str] = Counter()
+    for page in doc:
+        texts = {
+            re.sub(r"\s+", " ", b[4]).strip()
+            for b in page.get_text("blocks")
+            if b[6] == 0 and (b[3] < page.rect.height * 0.1 or b[1] > page.rect.height * 0.9)
+        }
+        occurrences.update(texts)
+    return {text for text, count in occurrences.items() if count >= max(2, len(doc) * 0.5)}
+
+
+def _infer_column_split(lines: list[dict[str, Any]], width: float) -> float | None:
+    body_lines = [line for line in lines if len(line["text"]) >= 25 and line["rect"].width < width * 0.65]
+    best_split = None
+    best_score = 0
+    for step in range(12, 29):
+        split = width * step / 40
+        left = [line for line in body_lines if line["rect"].x1 < split]
+        right = [line for line in body_lines if line["rect"].x0 > split]
+        if len(left) < 2 or len(right) < 2:
+            continue
+        overlap = min(max(l["rect"].y1 for l in left), max(l["rect"].y1 for l in right)) - max(
+            min(l["rect"].y0 for l in left), min(l["rect"].y0 for l in right)
+        )
+        if overlap <= 0:
+            continue
+        score = min(len(left), len(right)) * 3 + len(left) + len(right)
+        if score > best_score:
+            best_score = score
+            best_split = (max(l["rect"].x1 for l in left) + min(l["rect"].x0 for l in right)) / 2
+    return best_split
+
+
+def _order_layout_items(items: list[dict[str, Any]], split: float | None) -> list[dict[str, Any]]:
+    if split is None:
+        for item in items:
+            item["position"] = "通栏区域"
+        return sorted(items, key=lambda item: (round(item["rect"].y0, 1), item["rect"].x0))
+
+    spanning = []
+    columns = []
+    for item in items:
+        rect = item["rect"]
+        if rect.x0 < split < rect.x1:
+            item["position"] = "通栏区域"
+            spanning.append(item)
+        else:
+            item["position"] = "左栏" if rect.x1 <= split else "右栏"
+            columns.append(item)
+
+    def order_band(band: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(band, key=lambda item: (item["position"] == "右栏", round(item["rect"].y0, 1), item["rect"].x0))
+
+    ordered = []
+    # 通栏内容是阅读顺序的分隔带，不能统一移到整页开头或末尾。
+    for item in sorted(spanning, key=lambda item: (item["rect"].y0, item["rect"].x0)):
+        above = [other for other in columns if other["rect"].y0 < item["rect"].y0]
+        ordered.extend(order_band(above))
+        columns = [other for other in columns if other["rect"].y0 >= item["rect"].y0]
+        ordered.append(item)
+    ordered.extend(order_band(columns))
+    return ordered
+
+
+def _find_captioned_tables(page: fitz.Page, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    captions = [
+        item for item in items
+        if _CAPTION_PATTERN.match(item["text"])
+        and re.match(r"^(table|tab\.|表)\s*\d+", item["text"], re.IGNORECASE)
+    ]
+    if not captions:
+        return []
+    tables = list(page.find_tables(strategy="text").tables)
+    if not tables:
+        tables = list(page.find_tables(strategy="lines").tables)
+    regions = []
+    for caption in captions:
+        cap_rect = caption["rect"]
+        candidates = []
+        for table in tables:
+            if not (table.bbox[2] > cap_rect.x0 and table.bbox[0] < cap_rect.x1):
+                continue
+            gap_below = table.bbox[1] - cap_rect.y1
+            gap_above = cap_rect.y0 - table.bbox[3]
+            if 0 <= gap_below <= page.rect.height * 0.18:
+                candidates.append((gap_below, table))
+            elif 0 <= gap_above <= page.rect.height * 0.18:
+                candidates.append((gap_above, table))
+        if not candidates:
+            continue
+        _, table = min(candidates, key=lambda pair: pair[0])
+        words = sorted(page.get_text("words", clip=fitz.Rect(table.bbox)), key=lambda word: (word[3], word[0]))
+        lines: list[list[Any]] = []
+        for word in words:
+            if lines and abs(word[3] - lines[-1][0][3]) <= 3:
+                lines[-1].append(word)
+            else:
+                lines.append([word])
+        text_lines = [" ".join(word[4] for word in sorted(line, key=lambda word: word[0])) for line in lines]
+        regions.append({
+            "caption": caption,
+            "rect": fitz.Rect(table.bbox),
+            "rows": table.extract(),
+            "text_lines": text_lines,
+        })
+    return regions
+
+
+def _is_local_formula(item: dict[str, Any], page_width: float) -> bool:
+    text = re.sub(r"\s+", " ", item["text"]).strip()
+    if len(text) < 8 or len(text) > 180 or "=" not in text:
+        return False
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*\s*=\s*-?\d+(?:\.\d+)?", text):
+        return False
+    if re.match(r"^\d+:\s+", text) or re.search(
+        r"\b(?:for|while|if|then|else|do|return|end\s+for|end\s+if)\b", text, re.IGNORECASE,
+    ):
+        return False
+    return (
+        item["rect"].x0 > page_width * 0.22
+        and not text.endswith((".", "。", ":"))
+        and len(re.findall(r"[A-Za-z]{3,}", text)) <= 8
+    )
+
+
+def _extract_ordered_blocks_pymupdf(
+    page: fitz.Page, initial_section: str = "正文", running_matter: set[str] | None = None,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """根据行坐标、字体与通栏分隔带恢复阅读顺序，并保留跨页章节和原文坐标。"""
+    lines: list[dict[str, Any]] = []
+    rotated_lines: list[dict[str, Any]] = []
+    font_weights: Counter[float] = Counter()
+    raw_blocks = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)["blocks"]
+    for block_id, block in enumerate(raw_blocks):
+        if block["type"] != 0:
+            continue
+        block_text = re.sub(r"\s+", " ", " ".join(
+            "".join(span["text"] for span in line["spans"]) for line in block["lines"]
+        )).strip()
+        if running_matter and block_text in running_matter:
+            continue
+        for line in block["lines"]:
+            spans = [span for span in line["spans"] if span["text"].strip()]
+            if not spans:
+                continue
+            rect = fitz.Rect(line["bbox"])
+            text = "".join(span["text"] for span in line["spans"]).strip()
+            if abs(line["dir"][1]) > 0.2:
+                if rect.x1 >= page.rect.width * 0.12 and rect.x0 <= page.rect.width * 0.88:
+                    rotated_lines.append({"content": text, "bbox": list(rect)})
+                continue
+            if re.fullmatch(r"\d+|[ivxlcdm]+", text, re.IGNORECASE) and (
+                rect.y0 > page.rect.height * 0.9 or rect.y1 < page.rect.height * 0.06
+            ):
+                continue
+            size = max(span["size"] for span in spans)
+            bold = sum(len(span["text"]) for span in spans if span["flags"] & 16) > len(text) / 2
+            lines.append({"text": text, "rect": rect, "size": size, "bold": bold, "block_id": block_id})
+            for span in spans:
+                font_weights[round(span["size"] * 2) / 2] += len(span["text"])
+
+    body_size = font_weights.most_common(1)[0][0] if font_weights else 10.0
+    split = _infer_column_split(lines, page.rect.width)
+    merged_lines: list[dict[str, Any]] = []
+    for line in lines:
+        prev = merged_lines[-1] if merged_lines else None
+        # LaTeX 常把同一行的章节编号和标题写成两个 PDF line。
+        if prev and prev["block_id"] == line["block_id"] and (
+            abs(prev["rect"].y0 - line["rect"].y0) < min(prev["size"], line["size"]) * 0.3
+            and 0 <= line["rect"].x0 - prev["rect"].x1 < line["size"] * 4
+            and (split is None or not prev["rect"].x1 < split < line["rect"].x0)
+            and not _heading_text(prev["text"], prev["size"], prev["bold"], body_size)
+        ):
+            prev["text"] += " " + line["text"]
+            prev["rect"].include_rect(line["rect"])
+            prev["bold"] = prev["bold"] or line["bold"]
+        else:
+            merged_lines.append(dict(line))
+
+    items: list[dict[str, Any]] = []
+    for line in merged_lines:
+        text = line["text"]
+        heading = _heading_text(text, line["size"], line["bold"], body_size)
+        if (
+            not heading and page.number > 0 and line["bold"] and line["size"] >= body_size * 1.12
+            and line["rect"].y0 < page.rect.height * 0.15 and 2 <= len(text.split()) <= 12
+            and len(text) <= 100 and not re.search(r"[.:：;；!?。@]", text)
+            and not _CAPTION_PATTERN.match(text)
+        ):
+            heading = text
+        inline_section = re.match(
+            r"^(abstract|摘要|摘 要|keywords|index terms|关键词)\s*[:：.—–-]\s*(.+)$",
+            text, re.IGNORECASE,
+        )
+        parts = [(heading, text)]
+        if inline_section:
+            parts = [(inline_section[1], inline_section[1]), (None, inline_section[2])]
+        for heading, content in parts:
+            rect = line["rect"]
+            column = 0 if split is None or rect.x0 < split < rect.x1 else (1 if rect.x1 <= split else 2)
+            prev = items[-1] if items else None
+            if not heading and prev and prev["heading"] and (
+                prev["block_id"] == line["block_id"] and prev["column"] == column
+                and abs(prev["size"] - line["size"]) < 0.5
+                and (line["bold"] and prev["bold"] or line["size"] > body_size * 1.05)
+                and 0 <= rect.y0 - prev["rect"].y1 < line["size"]
+                and len(prev["text"]) + len(content) < 120
+            ):
+                prev["text"] += " " + content
+                prev["heading"] = prev["text"]
+                prev["rect"].include_rect(rect)
+            elif not heading and prev and not prev["heading"] and (
+                prev["block_id"] == line["block_id"] and prev["column"] == column
+            ):
+                prev["text"] += "\n" + content
+                prev["rect"].include_rect(rect)
+            else:
+                items.append({**line, "rect": fitz.Rect(rect), "text": content, "heading": heading, "column": column})
+
+    text_items = _order_layout_items(items, split)
+    table_regions = _find_captioned_tables(page, text_items)
+    figure_captions = [
+        item for item in text_items
+        if _CAPTION_PATTERN.match(item["text"])
+        and re.match(r"^(figure|fig\.|图)\s*\d+", item["text"], re.IGNORECASE)
+    ]
+    image_rects = [fitz.Rect(info["bbox"]) for info in page.get_image_info()] if figure_captions else []
+    figure_label_items = [
+        item for item in text_items
+        if len(item["text"]) <= 100 and not _CAPTION_PATTERN.match(item["text"])
+        and any(
+            rect.y0 - 25 <= item["rect"].y0 <= item["rect"].y1 <= rect.y1 + 5
+            and item["rect"].x1 > rect.x0 and item["rect"].x0 < rect.x1
+            and any(0 <= caption["rect"].y0 - rect.y1 <= 80 for caption in figure_captions)
+            for rect in image_rects
+        )
+    ]
+    figure_label_ids = {id(item) for item in figure_label_items}
+    for region in table_regions:
+        rect = region["rect"]
+        expanded = fitz.Rect(rect.x0 - 4, rect.y0 - 6, rect.x1 + 4, rect.y1 + 4)
+        region["items"] = [
+            item for item in text_items
+            if item is not region["caption"]
+            and expanded.contains(fitz.Point((item["rect"].x0 + item["rect"].x1) / 2,
+                                             (item["rect"].y0 + item["rect"].y1) / 2))
+        ]
+    table_item_ids = {id(item) for region in table_regions for item in region["items"]}
+
+    # 若无编号弱标题（如表头里的 "Method" / "Result"）同一水平线上并排存在其他文本项，视为表格列头而非正文章节标题
+    for item in text_items:
+        if not item["heading"] or not re.fullmatch(_WEAK_SECTION_NAMES, item["heading"], re.IGNORECASE):
+            continue
+        has_horizontal_peer = any(
+            other is not item
+            and abs(other["rect"].y0 - item["rect"].y0) <= max(item["size"] * 0.5, 4.5)
+            and (other["rect"].x0 >= item["rect"].x1 - 2 or other["rect"].x1 <= item["rect"].x0 + 2)
+            and (split is None or other["column"] == item["column"] or item["column"] == 0)
+            for other in text_items
+        )
+        if has_horizontal_peer:
+            item["heading"] = None
 
     blocks: list[dict[str, Any]] = []
     figures_tables: list[dict[str, Any]] = []
     formulas: list[dict[str, Any]] = []
-    current_section = "正文"
+    current_section = "前置信息" if page.number == 0 and initial_section == "正文" else initial_section
     md_lines: list[str] = []
 
-    heading_pattern = re.compile(
-        r"^(?:abstract|摘要|(?:\d+(?:\.\d+)*\.?\s+[A-Z\u4e00-\u9fff].{1,80})|(?:[IVX]+\.\s+[A-Z].{1,60})|(?:一|二|三|四|五|六)[、.．].{1,50})$",
-        re.IGNORECASE,
-    )
-    fig_tab_pattern = re.compile(r"^(figure|fig\.|table|图|表)\s*\d+[:.：\s]", re.IGNORECASE)
-
-    for _, _, _, txt, pos_label in text_items:
-        compact = re.sub(r"\s+", " ", txt).strip()
-        first_line = txt.splitlines()[0].strip()
-
-        if len(compact) <= 90 and heading_pattern.match(first_line):
-            current_section = first_line
+    consumed_formula_items: set[int] = set()
+    for item_index, item in enumerate(text_items):
+        if id(item) in table_item_ids or id(item) in consumed_formula_items or id(item) in figure_label_ids:
+            continue
+        txt, pos_label = item["text"], item["position"]
+        compact = _clean_block_text(txt)
+        block_start = len(blocks)
+        is_copyright_footer = (
+            item["rect"].y0 > page.rect.height * 0.80 and bool(_COPYRIGHT_FOOTER_PATTERN.search(compact))
+        )
+        is_footnote = is_copyright_footer or (
+            item["rect"].y0 > page.rect.height * 0.65 and item["size"] < body_size * 0.94 and (
+                re.match(r"^[∗*†‡]|\d+\s*[A-Z]", compact) or item["rect"].y0 > page.rect.height * 0.88
+            )
+        )
+        if is_footnote:
+            blocks.append({"block_type": "footnote", "section": "脚注", "position": pos_label, "content": compact})
+            md_lines.append(compact)
+        elif item["heading"]:
+            current_section = compact
             blocks.append(
                 {
                     "block_type": "heading",
                     "section": current_section,
                     "position": pos_label,
-                    "content": first_line,
-                }
-            )
-            md_lines.append(f"## {first_line}")
-        elif fig_tab_pattern.match(compact):
-            is_table = compact.lower().startswith(("table", "表"))
-            label_match = re.match(r"^((?:figure|fig\.|table|图|表)\s*\d+)", compact, re.IGNORECASE)
-            label = label_match.group(1) if label_match else ("Table" if is_table else "Figure")
-            figures_tables.append(
-                {
-                    "label": label,
-                    "kind": "table" if is_table else "figure",
-                    "position": pos_label,
-                    "caption": compact[:240],
-                    "summary": compact,
-                }
-            )
-            blocks.append(
-                {
-                    "block_type": "table" if is_table else "figure",
-                    "section": current_section,
-                    "position": pos_label,
                     "content": compact,
                 }
             )
-            md_lines.append(f"> [{label}] {compact}")
-        elif any(sym in compact for sym in ("=", "∑", "∫", "∈", "≤", "≥", "\\frac", "argmax", "argmin")) and len(compact) < 180:
-            formulas.append({"latex": compact, "meaning": f"位于「{current_section}」章节的数学表达式"})
+            md_lines.append(f"## {compact}")
+        elif _CAPTION_PATTERN.match(compact):
+            is_table = compact.lower().startswith(("table", "tab.", "表"))
+            label_match = re.match(r"^((?:figure|fig\.|table|tab\.|图|表)\s*\d+)", compact, re.IGNORECASE)
+            label = label_match.group(1) if label_match else ("Table" if is_table else "Figure")
+            entry: dict[str, Any] = {
+                    "label": label,
+                    "kind": "table" if is_table else "figure",
+                    "position": pos_label,
+                    "caption": compact,
+                    "summary": compact,
+                }
+            region = next((region for region in table_regions if region["caption"] is item), None)
+            content = compact
+            if region:
+                entry["rows"] = region["rows"]
+                entry["text_lines"] = region["text_lines"]
+                entry["bbox"] = list(region["rect"])
+                entry["extraction_status"] = "needs_review"
+                content += "\n[表格按坐标提取的行文字；列、合并单元格和数学符号须核对原页]\n"
+                content += "\n".join(region["text_lines"])
+            elif is_table:
+                entry["extraction_status"] = "caption_only"
+            figures_tables.append(entry)
+            blocks.append(
+                {
+                    "block_type": "table" if is_table else "figure",
+                    "section": "图表（章节待确认）",
+                    "position": pos_label,
+                    "content": content,
+                    "element_label": label,
+                    "nearby_section": current_section,
+                }
+            )
+            md_lines.append(f"> [{label}] {content}")
+        elif _is_local_formula(item, page.rect.width):
+            rect = fitz.Rect(item["rect"])
+            fragments = [compact]
+            for other in text_items[item_index + 1:]:
+                other_rect = other["rect"]
+                if other_rect.y0 > rect.y1 + item["size"] * 0.5:
+                    break
+                if (
+                    not other["heading"] and id(other) not in table_item_ids
+                    and "=" not in other["text"]
+                    and other_rect.y1 >= rect.y0 - item["size"] * 0.5
+                    and other_rect.x0 <= rect.x1 + item["size"] * 1.5
+                    and other_rect.x1 >= rect.x0 - item["size"] * 0.5
+                    and other_rect.height < item["size"] * 3
+                ):
+                    fragments.append(re.sub(r"\s+", " ", other["text"]).strip())
+                    rect.include_rect(other_rect)
+                    consumed_formula_items.add(id(other))
+            raw_formula = " ".join(fragments)
+            formulas.append({
+                "latex": "",
+                "raw_text": raw_formula,
+                "section": current_section,
+                "bbox": list(rect),
+                "status": "needs_review",
+                "meaning": f"位于「{current_section}」，PDF 文字层未可靠还原公式，请核对原页",
+            })
             blocks.append(
                 {
                     "block_type": "formula",
                     "section": current_section,
                     "position": pos_label,
-                    "content": compact,
+                    "content": f"[公式文字片段，须核对原页] {raw_formula}",
+                    "bbox": list(rect),
                 }
             )
-            md_lines.append(f"$$\n{compact}\n$$")
+            md_lines.append(f"> [公式文字片段，须核对原页] {raw_formula}")
+        elif page.number == 0 and current_section == "前置信息" and (
+            item["size"] > body_size * 1.3 and item["rect"].y0 < page.rect.height * 0.45
+        ):
+            blocks.append({"block_type": "title", "section": current_section, "position": pos_label, "content": compact})
+            md_lines.append(f"# {compact}")
         else:
             blocks.append(
                 {
@@ -142,8 +526,199 @@ def _extract_ordered_blocks_pymupdf(page: fitz.Page) -> tuple[str, list[dict[str
                 }
             )
             md_lines.append(compact)
+        for block in blocks[block_start:]:
+            block.setdefault("bbox", list(item["rect"]))
+
+    for line in rotated_lines:
+        blocks.append({
+            "block_type": "rotated_text", "section": "旋转文字（未纳入正文）",
+            "position": "旋转文字", **line,
+        })
+    for item in figure_label_items:
+        blocks.append({
+            "block_type": "figure_text", "section": "图中文字（未纳入正文）", "position": item["position"],
+            "content": re.sub(r"\s+", " ", item["text"]).strip(), "bbox": list(item["rect"]),
+        })
+    if len(figures_tables) == 1 and figures_tables[0]["kind"] == "figure" and rotated_lines:
+        figures_tables[0]["rotated_text"] = rotated_lines
+    if len(figures_tables) == 1 and figures_tables[0]["kind"] == "figure" and figure_label_items:
+        figures_tables[0]["figure_text"] = [
+            {"content": re.sub(r"\s+", " ", item["text"]).strip(), "bbox": list(item["rect"])}
+            for item in figure_label_items
+        ]
 
     return "\n\n".join(md_lines), blocks, figures_tables, formulas
+
+
+def _extract_abstract(pages_data: list[dict[str, Any]]) -> str:
+    paragraphs = [
+        block["content"].strip()
+        for page in pages_data
+        for block in page.get("blocks", [])
+        if _section_name(block.get("section") or "") in {"abstract", "摘要", "摘 要"}
+        and block.get("block_type") == "paragraph"
+        and block.get("content", "").strip()
+    ]
+    return "\n\n".join(paragraphs)
+
+
+def _annotate_section_paths(pages_data: list[dict[str, Any]]) -> None:
+    hierarchy: list[str] = []
+    for page in pages_data:
+        for block in page.get("blocks", []):
+            section = block.get("section") or "正文"
+            if block.get("block_type") in {"footnote", "title", "rotated_text", "figure_text", "figure", "table"}:
+                block["section_path"] = [section]
+                continue
+            number = re.match(r"^(\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?\s+", section)
+            if number:
+                prefix = number[1]
+                hierarchy = [
+                    parent for parent in hierarchy
+                    if (match := re.match(r"^(\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?\s+", parent))
+                    and prefix.startswith(match[1] + ".")
+                ]
+                hierarchy.append(section)
+            else:
+                hierarchy = [section]
+            block["section_path"] = list(hierarchy) if hierarchy and hierarchy[-1] == section else [section]
+
+
+def _associate_local_figures_and_tables(pages_data: list[dict[str, Any]]) -> None:
+    references: dict[str, Counter[str]] = {}
+    reference_pages: dict[tuple[str, str], set[int]] = {}
+    section_paths: dict[str, list[str]] = {}
+    for page in pages_data:
+        for block in page.get("blocks", []):
+            if block.get("block_type") != "paragraph":
+                continue
+            section = block.get("section") or ""
+            section_paths[section] = block.get("section_path") or [section]
+            if _section_name(section) in {"references", "bibliography", "参考文献", "前置信息"}:
+                continue
+            for match in re.finditer(r"\b(figures?|fig\.|tables?|tab\.)\s*(\d+)\b", block.get("content") or "", re.IGNORECASE):
+                kind = "table" if match[1].lower().startswith("tab") else "figure"
+                label = f"{kind} {match[2]}"
+                references.setdefault(label, Counter())[section] += 1
+                reference_pages.setdefault((label, section), set()).add(int(page["page_num"]))
+
+    for page in pages_data:
+        for block in page.get("blocks", []):
+            if block.get("block_type") not in {"figure", "table"}:
+                continue
+            if not block.get("element_label"):
+                continue
+            label = str(block.get("element_label") or "").lower()
+            label = re.sub(r"^fig\.", "figure", label)
+            label = re.sub(r"^tab\.", "table", label)
+            label = re.sub(r"\s+", " ", label).strip()
+            counts = references.get(label, Counter()).most_common()
+            page_num = int(page["page_num"])
+            same_page_refs = [
+                (sec_name, cnt) for sec_name, cnt in counts
+                if page_num in reference_pages.get((label, sec_name), set())
+            ]
+            def _is_appendix_sec(name: str) -> bool:
+                return bool(re.match(r"^(?:[A-Z](?:\.\d+)*\.?\s+|appendix\b|附录)", name or "", re.IGNORECASE))
+
+            section = "图表（章节待确认）"
+            status = "uncertain"
+            if (
+                len(same_page_refs) == 1
+                and counts
+                and _is_appendix_sec(counts[0][0])
+                and not _is_appendix_sec(same_page_refs[0][0])
+            ):
+                section = same_page_refs[0][0]
+                status = "referenced"
+            elif counts and counts[0][1] >= 2 and (len(counts) == 1 or counts[0][1] > counts[1][1]):
+                section = counts[0][0]
+                status = "referenced"
+            elif len(counts) == 1 and same_page_refs:
+                section = counts[0][0]
+                status = "referenced"
+            elif len(counts) > 1 and same_page_refs:
+                paths = [section_paths.get(name, [name]) for name, _ in counts]
+                common = []
+                for names in zip(*paths):
+                    if len(set(names)) != 1:
+                        break
+                    common.append(names[0])
+                if len(common) >= 2:
+                    section = common[-1]
+                    section_paths[section] = common
+                    status = "referenced_ancestor"
+            elif not counts and re.search(
+                r"appendix|supplement|visuali[sz]ations?|附录", block.get("nearby_section") or "", re.IGNORECASE,
+            ):
+                section = block["nearby_section"]
+                status = "contextual"
+            block["section"] = section
+            block["section_path"] = section_paths.get(section, [section])
+            for entry in page.get("figures_tables", []):
+                if entry.get("label") == block.get("element_label"):
+                    entry["section"] = section
+                    entry["section_status"] = status
+
+
+def _publication_year(pages_data: list[dict[str, Any]]) -> str:
+    if not pages_data:
+        return ""
+    for block in pages_data[0].get("blocks", []):
+        if block.get("section") not in {"前置信息", "脚注"}:
+            continue
+        text = block.get("content") or ""
+        if re.search(
+            r"\b(conference|proceedings|journal|published|copyright|pmlr|arxiv|preprint)\b|"
+            r"©\s*(?:19|20)\d{2}|association for computational linguistics|会议|期刊|出版",
+            text,
+            re.IGNORECASE,
+        ):
+            years = re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text)
+            if len(set(years)) == 1:
+                return years[0]
+    return ""
+
+
+def _extract_front_matter_authors(pages_data: list[dict[str, Any]]) -> str:
+    """从首页标题之后、Abstract 之前的前置信息中提取作者行，排除机构、邮箱和会议说明。"""
+    if not pages_data:
+        return ""
+    first_blocks = pages_data[0].get("blocks", [])
+    seen_title = False
+    author_candidates: list[str] = []
+    affiliation_re = re.compile(
+        r"@|https?://|github\.com|university|institute|laboratory|college|school of|department|"
+        r"academy|group|research|corp\.?|inc\.?|google|alibaba|microsoft|meta|tencent|bytedance|"
+        r"proceedings|conference|journal|copyright|corresponding|equal contribution|work done|"
+        r"preprint|arxiv|permission|provided proper|©",
+        re.IGNORECASE,
+    )
+    for b in first_blocks:
+        btype = b.get("block_type")
+        sec = b.get("section") or ""
+        if btype == "title":
+            seen_title = True
+            continue
+        if _section_name(sec) in {"abstract", "摘要", "摘 要", "introduction", "引言"}:
+            break
+        if not seen_title or sec != "前置信息" or btype != "paragraph":
+            continue
+        txt = (b.get("content") or "").strip()
+        if not txt or len(txt) > 260 or affiliation_re.search(txt):
+            continue
+        # 清理紧跟在姓名后的上标编号与星号/剑号，同时保留分隔作者的逗号
+        cleaned = re.sub(r"(?<=[^\W\d_])[∗*†‡§]*\d+(?:,\d+)*(?:,[∗*†‡§]+)?", "", txt)
+        cleaned = re.sub(r"[∗*†‡§]+", "", cleaned)
+        cleaned = re.sub(r"\s*,\s*", ", ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;")
+        if re.search(r"[^\W\d_][^\W\d_]+(?:\s+[A-Z]\.?)?\s+[^\W\d_][^\W\d_]+", cleaned) and not any(
+            ch.isdigit() for ch in cleaned
+        ):
+            author_candidates.append(cleaned)
+            if len(author_candidates) >= 12:
+                break
+    return ", ".join(author_candidates)[:320]
 
 
 def _heuristic_structured_extract(
@@ -156,25 +731,69 @@ def _heuristic_structured_extract(
         pno = int(p["page_num"])
         for blk in p.get("blocks", []):
             content = (blk.get("content") or "").strip()
-            section = (blk.get("section") or "").strip()
-            if content and len(content) >= 15:
+            section = " > ".join(blk.get("section_path") or [blk.get("section") or ""]).strip()
+            if (
+                content and len(content) >= 15 and blk.get("block_type") == "paragraph"
+                and _section_name(blk.get("section") or "") not in {
+                    "前置信息", "references", "bibliography", "参考文献", "致谢",
+                }
+            ):
                 all_blocks.append((pno, section, content))
 
+    used_quotes: set[str] = set()
+
     def find_best_evidence(
-        keywords: list[str], section_hints: list[str], default_missing: str = "未报告"
+        keywords: list[str], section_hints: list[str], default_missing: str = "未报告",
+        require: str = "", exclude: str = "", context: bool = False,
+        only_sections: list[str] | None = None, bonus_pattern: str = "",
+        allow_without_keyword: bool = False,
     ) -> tuple[str, dict[str, Any]]:
-        for pno, sec, content in all_blocks:
+        candidates = []
+        for pno, sec, paragraph in all_blocks:
             sec_low = sec.lower()
-            cnt_low = content.lower()
-            if any(h in sec_low for h in section_hints) or any(k in cnt_low for k in keywords):
-                quote = content[:220]
-                return content[:360], {
-                    "status": "extracted",
-                    "page": pno,
-                    "section": sec or "正文",
-                    "quote": quote,
-                    "element_ref": "",
-                }
+            if only_sections and not any(h in sec_low for h in only_sections):
+                continue
+            sentences = re.split(r"(?<=[.!?。！？])\s+(?=[A-Z\u4e00-\u9fff])", paragraph)
+            for sentence_index, content in enumerate(sentences):
+                content = content.strip()
+                if len(content) < 25 or content.count("•") >= 2:
+                    continue
+                if content[0].isascii() and content[0].islower():
+                    continue
+                if _INCOMPLETE_HEADING_END.search(content):
+                    continue
+                cnt_low = content.lower()
+                if require and not re.search(require, cnt_low, re.IGNORECASE):
+                    continue
+                if exclude and re.search(exclude, cnt_low, re.IGNORECASE):
+                    continue
+                hits = sum(
+                    bool(re.search(r"\b" + re.escape(k) + r"\b", cnt_low))
+                    if k.isascii() else k in cnt_low
+                    for k in keywords
+                )
+                # 章节仅作为排序先验，不能因出现在 Conclusion 就认定为局限性。
+                if hits or (allow_without_keyword and len(content) >= 40):
+                    score = min(hits, 3) + 4 * any(h in sec_low for h in section_hints)
+                    if bonus_pattern and re.search(bonus_pattern, content, re.IGNORECASE):
+                        score += 2
+                    if re.search(r"\b(propose|proposed|present|introduce|first)\b", cnt_low):
+                        score += 1
+                    if content[:120] in used_quotes:
+                        score -= 3
+                    if context and len(content) < 80 and sentence_index:
+                        content = sentences[sentence_index - 1] + " " + content
+                    candidates.append((score, pno, sec, content))
+        if candidates:
+            _, pno, sec, content = max(candidates, key=lambda candidate: candidate[0])
+            used_quotes.add(content[:120])
+            return content[:360], {
+                "status": "extracted",
+                "page": pno,
+                "section": sec or "正文",
+                "quote": content[:220],
+                "element_ref": "",
+            }
         return default_missing, {
             "status": default_missing,
             "page": None,
@@ -186,32 +805,58 @@ def _heuristic_structured_extract(
     detected_title = fallback_title
     if pages_data:
         first_blocks = pages_data[0].get("blocks", [])
-        for b in first_blocks[:4]:
+        title_parts: list[str] = []
+        for b in first_blocks:
             txt = (b.get("content") or "").strip()
-            if 8 <= len(txt) <= 180 and not txt.lower().startswith(("abstract", "摘要")):
-                detected_title = txt
+            if b.get("block_type") == "title" and txt:
+                title_parts.append(txt)
+            elif title_parts:
                 break
+        joined_title = " ".join(title_parts).strip()
+        if 8 <= len(joined_title) <= 260:
+            # 若 PDF metadata 已有更完整且前缀一致的标题，优先保留完整标题
+            fb_clean = re.sub(r"\s+", " ", (fallback_title or "")).strip()
+            if fb_clean and len(fb_clean) > len(joined_title) and fb_clean.lower().startswith(joined_title.lower()[:30]):
+                detected_title = fb_clean
+            else:
+                detected_title = joined_title
 
-    abstract_val, _ = find_best_evidence(["abstract", "摘要", "we propose", "本文提出", "this paper"], ["abstract", "摘要"], "未提取")
+    abstract_val = _extract_abstract(pages_data)
+    boilerplate_eval_exclude = (
+        r"in this section,\s*we\s+evaluate|to answer the following research questions|"
+        r"we conduct experiments to|summarizes the correspondence"
+    )
+    prior_limit_exclude = (
+        r"(?:address(?:es|ing)?|overcome(?:s|ing)?|mitigate(?:s|ing)?|beyond)\s+(?:these\s+|the\s+)?limitations?|"
+        r"face(?:s)?\s+fundamental\s+limitations?|these\s+limitations?\s+point\s+to"
+    )
+    has_dedicated_limitation_section = any(
+        any(h in sec.lower() for h in ("limitation", "局限")) for _, sec, _ in all_blocks
+    )
+
     problem_val, problem_ev = find_best_evidence(
-        ["problem", "challenge", "task", "aim to", "研究问题", "挑战", "针对", "address"],
+        ["problem", "challenge", "task", "aim to", "sequence modeling", "transduction", "研究问题", "挑战", "针对", "address"],
         ["introduction", "引言", "abstract", "摘要"],
         "未提取",
+        exclude=r"\b(bleu|accuracy|score|outperform|achieves?|improving over|f1)\b",
     )
     motivation_val, motivation_ev = find_best_evidence(
-        ["however", "existing", "lack", "suffer from", "然而", "现有方法", "不足", "痛点"],
+        ["existing", "lack", "suffer from", "sequential", "precludes", "constraint", "然而", "现有方法", "不足", "痛点"],
         ["introduction", "related", "引言", "背景"],
         "未提取",
+        context=True,
     )
     method_val, method_ev = find_best_evidence(
         ["propose", "method", "algorithm", "mechanism", "update", "提出", "算法", "机制", "方法"],
-        ["method", "approach", "methodology", "方法"],
+        ["introduction", "abstract", "引言", "摘要"],
         "未提取",
+        require=r"\b(propose|proposed|present|introduce)\b|提出",
     )
     innovation_val, innovation_ev = find_best_evidence(
         ["contribution", "novel", "innovation", "designing", "unify", "主要贡献", "创新"],
         ["introduction", "引言"],
         "未提取",
+        exclude=r"^however,\s+in\s+reality",
     )
     arch_val, arch_ev = find_best_evidence(
         ["architecture", "framework", "figure 1", "module", "pipeline", "架构", "框架", "模块"],
@@ -219,29 +864,45 @@ def _heuristic_structured_extract(
         "未提取",
     )
     dataset_val, dataset_ev = find_best_evidence(
-        ["dataset", "benchmark", "corpus", "evaluated on", "数据集", "基准"],
-        ["experiment", "dataset", "setup", "evaluation", "实验"],
+        ["dataset", "datasets", "benchmark", "benchmarks", "corpus", "evaluated on", "evaluate on", "数据集", "基准"],
+        ["experiment", "dataset", "setup", "evaluation", "task", "实验"],
         "未报告",
+        exclude=boilerplate_eval_exclude,
+        bonus_pattern=r"\b(?:WMT|HotpotQA|LoCoMo|LongMemEval|MultiAgentBench|MMLU|GSM8K|WebArena|ALFWorld|QA|Bench)\b|\d+\s*(?:million|thousand|benchmarks?|tasks?|datasets?|sentence pairs)",
     )
     eval_val, eval_ev = find_best_evidence(
-        ["outperform", "accuracy", "f1", "exact match", "bleu", "metric", "table 1", "实验结果", "指标"],
-        ["result", "experiment", "evaluation", "结果", "实验"],
+        ["outperform", "outperforms", "accuracy", "f1", "exact match", "bleu", "metric", "points", "table 1", "table 2", "实验结果", "指标"],
+        ["result", "experiment", "evaluation", "abstract", "结果", "实验"],
         "未报告",
+        exclude=boilerplate_eval_exclude,
+        bonus_pattern=r"\d+(?:\.\d+)?\s*(?:%|bleu|f1|em|points?|×|x)\b",
     )
     adv_val, adv_ev = find_best_evidence(
         ["outperform", "efficient", "fast", "reduce", "superior", "优势", "优于", "提升", "降低"],
-        ["result", "analysis", "experiment", "实验"],
+        ["result", "analysis", "experiment", "abstract", "实验"],
         "未提取",
+        exclude=boilerplate_eval_exclude,
     )
-    limit_val, limit_ev = find_best_evidence(
-        ["limitation", "future work", "drawback", "cost", "局限", "不足", "未来工作"],
-        ["limitation", "discussion", "conclusion", "局限", "结论"],
-        "未报告",
-    )
+    if has_dedicated_limitation_section:
+        limit_val, limit_ev = find_best_evidence(
+            ["limitation", "limitations", "however", "remain", "cost", "overhead", "challenge", "局限", "不足"],
+            ["limitation", "局限"],
+            "未报告",
+            only_sections=["limitation", "局限"],
+            exclude=prior_limit_exclude,
+            allow_without_keyword=True,
+        )
+    else:
+        limit_val, limit_ev = find_best_evidence(
+            ["limitation", "limitations", "drawback", "局限"],
+            ["limitation", "discussion", "conclusion", "局限", "结论"],
+            "未报告",
+            only_sections=["limitation", "discussion", "conclusion", "局限", "讨论", "结论"],
+            exclude=prior_limit_exclude,
+        )
 
-    full_text = "\n".join(c for _, _, c in all_blocks[:30])
-    year_match = re.search(r"\b(201\d|202\d)\b", full_text)
-    year_str = year_match.group(1) if year_match else ""
+    year_str = _publication_year(pages_data)
+    authors_str = _extract_front_matter_authors(pages_data)
 
     summary_md = (
         f"### 《{detected_title}》结构化精读总结\n"
@@ -256,10 +917,10 @@ def _heuristic_structured_extract(
     return {
         "metadata": {
             "title": detected_title,
-            "authors": "",
+            "authors": authors_str,
             "year": year_str,
             "venue": "",
-            "abstract": abstract_val if abstract_val != "未提取" else (pages_data[0]["ordered_markdown"][:400] if pages_data else ""),
+            "abstract": abstract_val,
         },
         "fields": {
             "research_problem": problem_val,
@@ -299,7 +960,9 @@ def _build_chunks_from_pages(pages_data: list[dict[str, Any]], max_chars: int = 
 
         for blk in page.get("blocks", []):
             btype = blk.get("block_type", "paragraph")
-            sec = (blk.get("section") or buf_section or "正文").strip()
+            if btype in {"rotated_text", "figure_text"}:
+                continue
+            sec = " > ".join(blk.get("section_path") or [blk.get("section") or buf_section or "正文"]).strip()
             content = (blk.get("content") or "").strip()
             if not content:
                 continue
@@ -331,7 +994,7 @@ def _build_chunks_from_pages(pages_data: list[dict[str, Any]], max_chars: int = 
                 chunk_idx += 1
                 continue
 
-            if buf_len + len(content) > max_chars and buf_texts:
+            if buf_texts and (sec != buf_section or buf_len + len(content) > max_chars):
                 chunks.append(
                     {
                         "page_num": pno,
@@ -787,7 +1450,7 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
     """
     执行完整的多模态论文解析流水线：
     Step 1: PyMuPDF 逐页渲染 PNG 图像 + 双栏底层文本排序提取
-    Step 2: 调用 VLM (deepseek-v4.1-flash-1017) 逐页执行版面分析（阅读顺序、章节、公式、图表解读）
+    Step 2: 本地坐标/字体版面分析；配置 Key 且 MAX_VLM_PAGES_PER_PAPER > 0 时再调用 VLM 增强
     Step 3: 调用 LLM (deepseek-v4.1-flash-1017) 抽取统一语义字段 + 原文页码与原句溯源证据链
     Step 4: 调用 DashScope Embedding (qwen3.7-text-embedding) 进行语义向量化入库
     Step 5: 自动同步更新该论文所属全部专题的知识图谱
@@ -811,6 +1474,7 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
     use_real_api = ai_client.is_configured
     vlm_errors: list[str] = []
     pages_data: list[dict[str, Any]] = []
+    local_pages_data: list[dict[str, Any]] = []
 
     try:
         if not pdf_path.exists():
@@ -823,6 +1487,8 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
 
         zoom = settings.pdf_render_dpi / 72.0
         matrix = fitz.Matrix(zoom, zoom)
+        running_matter = _detect_running_matter(doc)
+        local_section = "正文"
 
         for idx in range(total_pages):
             page_num = idx + 1
@@ -837,7 +1503,13 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
             img_path = paper_img_dir / f"page_{page_num:03d}.png"
             pix.save(str(img_path))
 
-            ordered_md_local, local_blocks, local_ft, local_formulas = _extract_ordered_blocks_pymupdf(page)
+            ordered_md_local, local_blocks, local_ft, local_formulas = _extract_ordered_blocks_pymupdf(
+                page, initial_section=local_section, running_matter=running_matter,
+            )
+            local_pages_data.append({"blocks": local_blocks})
+            for block in local_blocks:
+                if block["block_type"] == "heading":
+                    local_section = block["section"]
             raw_pdf_text = page.get_text("text") or ordered_md_local
             parse_source = "pdf_text_fallback"
             ordered_md = ordered_md_local
@@ -880,6 +1552,10 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
                 }
             )
 
+        _annotate_section_paths(local_pages_data)
+        _annotate_section_paths(pages_data)
+        _associate_local_figures_and_tables(pages_data)
+
         # Step 2.5: 单独裁剪并保存论文最重要的「核心主图（Main Architecture Figure）」+ VLM 深度解构
         with db_session() as conn:
             conn.execute(
@@ -908,12 +1584,29 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
         if use_real_api:
             try:
                 assembled_pages = []
+                skip_sections = {"references", "bibliography", "acknowledgements", "acknowledgments", "acknowledgement", "acknowledgment", "参考文献", "致谢"}
                 for p in pages_data:
+                    page_parts: list[str] = []
+                    for blk in p.get("blocks") or []:
+                        btype = blk.get("block_type")
+                        sec = _section_name(blk.get("section") or "")
+                        if btype in {"rotated_text", "figure_text", "footnote"} or sec in skip_sections:
+                            continue
+                        content = (blk.get("content") or "").strip()
+                        if not content:
+                            continue
+                        if btype == "heading":
+                            page_parts.append(f"## {content}")
+                        else:
+                            page_parts.append(content)
+                    page_body = "\n".join(page_parts).strip() or (p.get("ordered_markdown") or "")
+                    if not page_body:
+                        continue
                     ft_desc = ""
                     if p["figures_tables"]:
-                        ft_desc = "\n[本页图表解读]: " + json.dumps(p["figures_tables"], ensure_ascii=False)
+                        ft_desc = "\n[本页图表信息]: " + json.dumps(p["figures_tables"], ensure_ascii=False)
                     assembled_pages.append(
-                        f"=== [Page {p['page_num']}] ===\n{p['ordered_markdown'][:3000]}{ft_desc}"
+                        f"=== [Page {p['page_num']}] ===\n{page_body[:3500]}{ft_desc}"
                     )
                 combined_content = "\n\n".join(assembled_pages)[:42000]
                 llm_raw = ai_client.call_llm_chat(
@@ -934,6 +1627,11 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
 
         if structured_result is None:
             structured_result = _heuristic_structured_extract(fallback_title, pages_data)
+        metadata = structured_result.setdefault("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValueError("论文结构化 metadata 必须为对象")
+        # 摘要是有明确版面边界的原文，不让语义模型概述或关键词命中覆盖它。
+        metadata["abstract"] = _extract_abstract(local_pages_data) or _extract_abstract(pages_data)
 
         # Step 4: 构建分块并调用 Embedding 模型生成语义向量
         with db_session() as conn:
@@ -1007,7 +1705,11 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
         final_status = "partial" if (use_real_api and vlm_errors) else "completed"
         parse_mode = "api" if use_real_api else "fallback_no_key"
         progress_msg = (
-            "解析完成（真实 VLM + LLM + Embedding API）"
+            (
+                "解析完成（真实 VLM + LLM + Embedding API）"
+                if settings.max_vlm_pages_per_paper > 0
+                else "解析完成（本地版面解析 + LLM + Embedding API）"
+            )
             if (use_real_api and not vlm_errors)
             else (
                 "部分完成（含降级项）"
@@ -1103,14 +1805,16 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
 
             extracted_title = (meta.get("title") or "").strip()
             final_title = extracted_title if len(extracted_title) >= 4 else fallback_title
+            is_local_mode = extraction_mode == "local_heuristic_no_api_key"
+            meta_authors = (meta.get("authors") or "").strip()
             conn.execute(
                 """
                 UPDATE papers
                 SET title = ?,
-                    authors = COALESCE(NULLIF(?, ''), authors),
-                    year = COALESCE(NULLIF(?, ''), year),
+                    authors = CASE WHEN ? THEN COALESCE(NULLIF(authors, ''), ?) ELSE COALESCE(NULLIF(?, ''), authors) END,
+                    year = CASE WHEN ? THEN ? ELSE COALESCE(NULLIF(?, ''), year) END,
                     venue = COALESCE(NULLIF(?, ''), venue),
-                    abstract = COALESCE(NULLIF(?, ''), abstract),
+                    abstract = ?,
                     page_count = ?,
                     main_figure_path = ?,
                     main_figure_page = ?,
@@ -1127,7 +1831,11 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
                 """,
                 (
                     final_title,
-                    (meta.get("authors") or "").strip(),
+                    is_local_mode,
+                    meta_authors,
+                    meta_authors,
+                    is_local_mode,
+                    str(meta.get("year") or "").strip(),
                     str(meta.get("year") or "").strip(),
                     (meta.get("venue") or "").strip(),
                     (meta.get("abstract") or "").strip(),
@@ -1196,6 +1904,16 @@ def get_paper_detail(paper_id: int) -> dict[str, Any] | None:
             (paper_id,),
         ).fetchall()
 
+        highlights = conn.execute(
+            """
+            SELECT id, paper_id, page_num, selection_mode, selected_text, rects_json, color, note_id, created_at
+            FROM paper_highlights
+            WHERE paper_id = ?
+            ORDER BY page_num ASC, id ASC
+            """,
+            (paper_id,),
+        ).fetchall()
+
         structured_dict = None
         if sf:
             structured_dict = {
@@ -1249,6 +1967,20 @@ def get_paper_detail(paper_id: int) -> dict[str, Any] | None:
             "created_at": paper["created_at"],
             "updated_at": paper["updated_at"],
             "topics": [{"id": int(t["id"]), "name": t["name"]} for t in topics],
+            "highlights": [
+                {
+                    "id": int(h["id"]),
+                    "paper_id": int(h["paper_id"]),
+                    "page_num": int(h["page_num"]),
+                    "selection_mode": h["selection_mode"],
+                    "selected_text": h["selected_text"],
+                    "rects": json_loads_safe(h["rects_json"], []),
+                    "color": h["color"],
+                    "note_id": h["note_id"],
+                    "created_at": h["created_at"],
+                }
+                for h in highlights
+            ],
             "structured": structured_dict,
             "pages": [
                 {
@@ -1283,6 +2015,10 @@ def move_paper_to_folder(paper_id: int, target_folder_id: int) -> dict[str, Any]
 
         conn.execute(
             "UPDATE papers SET folder_id = ?, updated_at = ? WHERE id = ?",
+            (target_folder_id, now_iso(), paper_id),
+        )
+        conn.execute(
+            "UPDATE notes SET topic_id = ?, updated_at = ? WHERE paper_id = ? AND source_type != 'comparison'",
             (target_folder_id, now_iso(), paper_id),
         )
         conn.execute("DELETE FROM topic_papers WHERE paper_id = ?", (paper_id,))
