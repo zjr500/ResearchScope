@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>文献工作台</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <header class="app-tabstrip">
@@ -20,15 +20,24 @@
   </header>
 
   <!-- ============================================================
-       第一层视图：文献库（左：领域文件夹栏 | 右：当前文件夹工作区）
+       第一层视图：文献库与专题知识管理（左：专题与全局导航 | 右：主工作区）
        ============================================================ -->
   <div id="libraryShell" class="library-shell">
     <aside class="folder-sidebar">
       <div class="sidebar-bar">
-        <span class="sidebar-heading">文件夹</span>
+        <span class="sidebar-heading">研究专题</span>
         <button class="btn btn-sm" onclick="openTopicModal(false)">新建</button>
       </div>
       <div id="topicList" class="folder-list"></div>
+      <nav class="sidebar-global-nav" aria-label="知识库导航">
+        <button id="navPersonalNotesBtn" class="sidebar-nav-btn" onclick="openPersonalNotesStage()">
+          <span>个人笔记</span>
+          <span id="totalNotesCountBadge" class="folder-count">0</span>
+        </button>
+        <button id="navQaHistoryBtn" class="sidebar-nav-btn" onclick="openQaHistoryStage()">
+          <span>问答历史</span>
+        </button>
+      </nav>
     </aside>
 
     <!-- 未建文件夹时的干净引导页 -->
@@ -36,35 +45,36 @@
       <div id="libraryStatus" class="blank-slate" role="status">正在加载文献库…</div>
       <div id="libraryOnboarding" class="blank-slate" hidden>
         <span class="eyebrow">文献库</span>
-        <h1>从一个文件夹开始</h1>
-        <p>按研究主题整理论文。创建文件夹后，即可上传 PDF。</p>
-        <button class="btn btn-primary" onclick="openTopicModal(false)">新建第一个文件夹</button>
+        <h1>从一个研究专题开始</h1>
+        <p>按研究方向整理论文 PDF，统一沉淀结构化摘要、选区批注与跨论文对比笔记。</p>
+        <button class="btn btn-primary" onclick="openTopicModal(false)">新建第一个专题</button>
       </div>
     </main>
 
-    <!-- 已选文件夹时的文件夹工作区 -->
+    <!-- 已选专题时的文件夹工作区 -->
     <main id="activeFolderStage" class="folder-stage" style="display:none;">
       <div class="stage-header">
         <div class="stage-folder-header">
           <div class="stage-folder-info">
             <span id="folderPath" class="eyebrow"></span>
-            <h1 id="currentFolderTitle" class="stage-folder-title">文件夹</h1>
+            <h1 id="currentFolderTitle" class="stage-folder-title">专题</h1>
             <p id="currentFolderMeta" class="stage-folder-meta"></p>
           </div>
-          <div class="action-group folder-actions" aria-label="管理当前文件夹" role="group">
-            <button class="btn btn-sm" onclick="openSubFolderModal()">新建子文件夹</button>
-            <button class="btn btn-sm" onclick="openTopicModal(true)">编辑文件夹</button>
-            <button class="btn btn-sm btn-danger-text" onclick="performAction(deleteCurrentTopic, '删除文件夹失败', this)">删除文件夹</button>
+          <div class="action-group folder-actions" aria-label="管理当前专题" role="group">
+            <button class="btn btn-sm" onclick="openPersonalNotesStage(state.currentTopicId)">本专题笔记</button>
+            <button class="btn btn-sm" onclick="openSubFolderModal()">新建子专题</button>
+            <button class="btn btn-sm" onclick="openTopicModal(true)">编辑专题</button>
+            <button class="btn btn-sm btn-danger-text" onclick="performAction(deleteCurrentTopic, '删除专题失败', this)">删除专题</button>
           </div>
         </div>
-        <nav class="mode-switch" aria-label="文件夹工具">
+        <nav class="mode-switch" aria-label="专题工具">
           <button class="mode-btn active" data-fmode="list" onclick="switchFolderMode('list')">文献列表</button>
           <button class="mode-btn" data-fmode="compare" onclick="switchFolderMode('compare')">跨论文对比</button>
-          <button class="mode-btn" data-fmode="folder-qa" onclick="switchFolderMode('folder-qa')">文件夹问答</button>
+          <button class="mode-btn" data-fmode="folder-qa" onclick="switchFolderMode('folder-qa')">专题问答</button>
         </nav>
       </div>
 
-      <!-- 文件夹模式 1：Zotero 式文献表格 + 右侧选中项详情栏 -->
+      <!-- 文件夹模式 1：文献表格 + 右侧选中项详情栏 -->
       <section id="fmode-list" class="folder-subview active">
         <div id="itemsMasterDetail" class="items-master-detail no-selection">
           <div class="table-pane">
@@ -94,13 +104,13 @@
         </div>
       </section>
 
-      <!-- 文件夹模式 2：跨论文 9 大统一字段对比与实验可比性分析（全宽） -->
+      <!-- 文件夹模式 2：跨论文 9 大统一字段对比与实验可比性分析 -->
       <section id="fmode-compare" class="folder-subview">
         <div class="action-bar">
           <div class="action-group analysis-fields">
             <label for="compareScopeSelect">对比范围</label>
             <select id="compareScopeSelect" onchange="updateAnalysisActions()">
-              <option value="topic">当前文件夹全部论文</option>
+              <option value="topic">当前专题全部论文</option>
               <option value="selected">已勾选的论文</option>
             </select>
             <input id="compareFocusInput" type="text" aria-label="对比重点" placeholder="对比重点（可选）" />
@@ -111,16 +121,17 @@
         <div id="compareResultArea" class="full-stage-body" aria-live="polite"></div>
       </section>
 
-      <!-- 文件夹模式 3：文件夹级 RAG 溯源问答 -->
+      <!-- 文件夹模式 3：专题级 RAG 溯源问答 -->
       <section id="fmode-folder-qa" class="folder-subview">
         <div class="action-bar">
           <div class="action-group analysis-fields">
             <label for="folderQaScopeSelect">检索范围</label>
             <select id="folderQaScopeSelect" onchange="updateAnalysisActions()">
-              <option value="topic">当前文件夹全部论文</option>
+              <option value="topic">当前专题全部论文</option>
               <option value="selected">已勾选的论文</option>
             </select>
-            <input id="folderQaInput" type="text" aria-label="文件夹问答的问题" placeholder="例如：这些论文用了哪些数据集？" onkeydown="if(event.key==='Enter' && !event.isComposing) runFolderQA()" />
+            <label class="inline-check"><input id="folderQaIncludeNotes" type="checkbox" checked /> 结合个人笔记</label>
+            <input id="folderQaInput" type="text" aria-label="专题问答的问题" placeholder="例如：这些论文用了哪些数据集？各自有什么局限？" onkeydown="if(event.key==='Enter' && !event.isComposing) runFolderQA()" />
           </div>
           <button id="folderQaBtn" class="btn btn-primary" onclick="runFolderQA()">提问</button>
         </div>
@@ -128,54 +139,167 @@
         <div id="folderQaResultArea" class="full-stage-body" aria-live="polite"></div>
       </section>
     </main>
+
+    <!-- 专题笔记管理与个人笔记 RAG 问答工作区 -->
+    <main id="notesStage" class="folder-stage" style="display:none;">
+      <div class="stage-header">
+        <div class="stage-folder-header">
+          <div class="stage-folder-info">
+            <span class="eyebrow">个人知识沉淀</span>
+            <h1 class="stage-folder-title">专题笔记</h1>
+            <p id="notesStageMeta" class="stage-folder-meta">统一管理阅读思考、论文选区批注、AI 问答记录与跨论文对比成果</p>
+          </div>
+          <div class="action-group">
+            <button class="btn btn-primary" onclick="openGlobalNoteComposer()">新建笔记</button>
+          </div>
+        </div>
+        <nav class="mode-switch" aria-label="个人笔记视图">
+          <button class="mode-btn active" data-nmode="manage" onclick="switchNotesMode('manage')">笔记管理</button>
+          <button class="mode-btn" data-nmode="qa" onclick="switchNotesMode('qa')">基于笔记问答</button>
+        </nav>
+      </div>
+
+      <!-- 笔记管理子视图 -->
+      <section id="nmode-manage" class="folder-subview active">
+        <div class="action-bar">
+          <div class="action-group notes-filter-bar">
+            <input id="notesSearchInput" type="text" aria-label="检索个人笔记" placeholder="搜索笔记内容、标题、标签或关联论文" oninput="scheduleNotesReload()" />
+            <select id="notesTopicFilter" aria-label="按专题筛选笔记" onchange="loadGlobalNotes()">
+              <option value="">全部研究专题</option>
+            </select>
+            <select id="notesSourceFilter" aria-label="按来源筛选笔记" onchange="loadGlobalNotes()">
+              <option value="">全部笔记来源</option>
+              <option value="manual">个人阅读笔记</option>
+              <option value="selection">论文选区笔记</option>
+              <option value="qa">AI 问答转笔记</option>
+              <option value="comparison">跨论文分析成果</option>
+            </select>
+          </div>
+          <span id="notesFilterCount" class="selection-count"></span>
+        </div>
+
+        <div id="notesMasterDetail" class="notes-master-detail no-selection">
+          <div id="notesListContainer" class="notes-list-pane"></div>
+          <aside id="globalNoteDetailPane" class="note-detail-pane" hidden></aside>
+        </div>
+      </section>
+
+      <!-- 基于个人笔记进行 RAG 问答子视图 -->
+      <section id="nmode-qa" class="folder-subview">
+        <div class="action-bar">
+          <div class="action-group analysis-fields">
+            <label for="notesQaTopicSelect">笔记范围</label>
+            <select id="notesQaTopicSelect">
+              <option value="">全部个人笔记</option>
+            </select>
+            <label class="inline-check"><input id="notesQaIncludePapers" type="checkbox" checked /> 联合关联论文原文</label>
+            <input id="notesQaInput" type="text" aria-label="基于个人笔记提问" placeholder="基于你的阅读笔记、选区批注与对比成果提问…" onkeydown="if(event.key==='Enter' && !event.isComposing) runNotesRAGQA()" />
+          </div>
+          <button id="notesQaSubmitBtn" class="btn btn-primary" onclick="runNotesRAGQA()">提问</button>
+        </div>
+        <p class="scope-hint">系统将检索匹配的个人笔记与关联论文片段，区分你的个人思考与原文事实并给出处链接。</p>
+        <div id="notesQaResultArea" class="full-stage-body" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <!-- 问答历史回顾工作区 -->
+    <main id="historyStage" class="folder-stage" style="display:none;">
+      <div class="stage-header">
+        <div class="stage-folder-header">
+          <div class="stage-folder-info">
+            <span class="eyebrow">研究记录</span>
+            <h1 class="stage-folder-title">问答历史</h1>
+            <p class="stage-folder-meta">查看过往文献与笔记问答记录，支持一键转存为个人笔记或定位原文</p>
+          </div>
+          <div class="action-group">
+            <label for="historyTopicFilter">专题筛选</label>
+            <select id="historyTopicFilter" onchange="loadQaHistory()">
+              <option value="">全部研究专题</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div id="historyListArea" class="full-stage-body"></div>
+    </main>
   </div>
 
   <!-- ============================================================
-       第二层视图：单篇论文精读阅读器（左：PDF 阅读 | 右：总结/翻译/本篇问答）
+       第二层视图：单篇论文 PDF.js 阅读器（左：文本选区/矩形框选 | 右：摘要/翻译/问答/笔记）
        ============================================================ -->
   <main id="readerShell" class="reader-shell">
     <header class="reader-heading">
       <span id="readerFolderName" class="eyebrow"></span>
       <h1 id="readerTitle"></h1>
     </header>
-    <!-- 左栏：PDF 在线阅读区 -->
+    <!-- 左栏：PDF.js 在线阅读与选区交互区 -->
     <section class="pdf-pane">
       <div class="pdf-toolbar">
         <div class="action-group">
-          <div class="mode-switch">
-            <button id="pdfModePageBtn" class="mode-btn active" onclick="setPdfViewMode('page')">分页阅读</button>
-            <button id="pdfModeNativeBtn" class="mode-btn" onclick="setPdfViewMode('native')">原始 PDF</button>
+          <div class="mode-switch" role="group" aria-label="PDF 选区模式">
+            <button id="pdfModeTextBtn" class="mode-btn active" onclick="setPdfViewMode('text')">文本选择</button>
+            <button id="pdfModeRectBtn" class="mode-btn" onclick="setPdfViewMode('rect')">矩形框选</button>
           </div>
         </div>
 
         <div id="pdfPageControls" class="action-group">
           <button id="readerPrevPage" class="btn btn-sm" onclick="changeReaderPage(-1)">上一页</button>
-          <span style="font-size:12px;color:#52525b;">
+          <span class="page-counter">
+            第
             <input id="readerPageInput" type="number" aria-label="跳转页码" min="1" value="1" onchange="jumpReaderPageInput()" />
             / <span id="readerTotalPages">1</span> 页
           </span>
           <button id="readerNextPage" class="btn btn-sm" onclick="changeReaderPage(1)">下一页</button>
+          <div id="pdfZoomControls" class="action-group zoom-controls">
+            <button class="btn btn-sm" onclick="adjustReaderZoom(-0.15)">缩小</button>
+            <button id="readerZoomResetBtn" class="text-link-btn" onclick="resetReaderZoom()">适应宽度</button>
+            <button class="btn btn-sm" onclick="adjustReaderZoom(0.15)">放大</button>
+          </div>
         </div>
 
         <div class="action-group">
-          <a id="readerDownloadPdfLink" class="text-link-btn" href="#" target="_blank" rel="noopener">新窗口打开 PDF</a>
+          <a id="readerDownloadPdfLink" class="text-link-btn" href="#" target="_blank" rel="noopener">新窗口打开</a>
         </div>
       </div>
 
+      <div id="readerModeHint" class="mode-hint-bar" hidden>
+        矩形框选模式：在页面上按住鼠标拖动框选公式、架构图或实验表格，松开后可执行翻译、讲解、高亮或一键存为笔记。
+      </div>
       <div id="readerQuoteBar" class="quote-highlight-bar" hidden></div>
+
       <div id="pdfPageViewport" class="pdf-viewport">
         <p id="readerPageNotice" class="notice-bar" hidden></p>
-        <img id="readerPageImg" class="pdf-page-img" alt="论文页面" />
+        <div id="pdfStageWrapper" class="pdf-stage-wrapper">
+          <canvas id="pdfCanvas" class="pdf-canvas"></canvas>
+          <img id="readerPageImg" class="pdf-page-img" alt="论文页面" hidden />
+          <div id="pdfHighlightLayer" class="pdf-highlight-layer"></div>
+          <div id="pdfTextLayer" class="textLayer"></div>
+          <div id="pdfRectLayer" class="pdf-rect-layer" hidden>
+            <div id="pdfDragBox" class="pdf-drag-box" hidden></div>
+          </div>
+          <div id="pdfFloatingMenu" class="pdf-floating-menu" role="toolbar" aria-label="PDF 选区操作" hidden>
+            <button type="button" class="floating-menu-btn" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('translate')">翻译</button>
+            <button type="button" class="floating-menu-btn" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('explain')">讲解</button>
+            <span class="hl-color-picker" role="group" aria-label="选择高亮颜色">
+              <button type="button" class="hl-dot hl-dot-yellow" title="黄色高亮" aria-label="黄色高亮" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('highlight', 'yellow')"></button>
+              <button type="button" class="hl-dot hl-dot-red" title="红色高亮" aria-label="红色高亮" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('highlight', 'red')"></button>
+              <button type="button" class="hl-dot hl-dot-green" title="绿色高亮" aria-label="绿色高亮" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('highlight', 'green')"></button>
+              <button type="button" class="hl-dot hl-dot-blue" title="蓝色高亮" aria-label="蓝色高亮" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('highlight', 'blue')"></button>
+              <button type="button" class="hl-dot hl-dot-orange" title="橙色高亮" aria-label="橙色高亮" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('highlight', 'orange')"></button>
+            </span>
+            <button type="button" class="floating-menu-btn" onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('note')">笔记</button>
+            <button id="floatingSetMainFigBtn" type="button" class="floating-menu-btn" hidden onmousedown="event.preventDefault()" onclick="handlePdfSelectionAction('main-figure')">设为主图</button>
+          </div>
+        </div>
       </div>
-      <iframe id="pdfNativeFrame" class="pdf-native-frame" title="原始 PDF" hidden></iframe>
     </section>
 
-    <!-- 右栏：纯粹面向当前单篇论文的三个辅助面板 -->
+    <!-- 右栏：面向当前单篇论文的四个辅助面板 -->
     <section class="study-pane">
       <nav class="sub-nav" aria-label="单篇论文工具">
         <button class="sub-nav-btn active" data-rsub="summary" onclick="switchReaderSubTab('summary')">摘要与主图</button>
         <button class="sub-nav-btn" data-rsub="translate" onclick="switchReaderSubTab('translate')">翻译与原文</button>
         <button class="sub-nav-btn" data-rsub="paper-qa" onclick="switchReaderSubTab('paper-qa')">本篇问答</button>
+        <button class="sub-nav-btn" data-rsub="notes" onclick="switchReaderSubTab('notes')">个人笔记 <span id="readerNotesCount" class="tab-count"></span></button>
       </nav>
 
       <!-- 单篇子面板 1：核心主图 + 结构化总结 + 9 大统一语义字段 -->
@@ -185,13 +309,21 @@
       <div id="rsub-translate" class="study-body" hidden>
         <div class="section-box">
           <div class="section-box-header">
-            <label class="section-box-title" for="selectionTranslateInput">待翻译原文</label>
+            <label class="section-box-title" for="selectionTranslateInput">待翻译内容</label>
+            <select id="translateTargetLang" aria-label="译文语言模式" style="height:28px;min-height:28px;font-size:12px;">
+              <option value="auto">自动学术互译</option>
+              <option value="bilingual">中英双语对照</option>
+              <option value="zh">译为学术中文</option>
+              <option value="en">译为学术英文</option>
+            </select>
           </div>
-          <p class="field-hint">可粘贴原文，或在下方选中文本后点击「使用选中文本」。</p>
-          <textarea id="selectionTranslateInput" rows="4" placeholder="粘贴论文中的一段原文"></textarea>
+          <p class="field-hint">可在左侧 PDF 页面直接划选文字或矩形框选图表后点击「翻译」，也可在此粘贴段落。</p>
+          <div id="translationCropPreview" class="crop-preview-bar" hidden></div>
+          <textarea id="selectionTranslateInput" rows="4" placeholder="粘贴或在左侧 PDF 中划选一段原文"></textarea>
           <p id="translationSourceHint" class="field-hint" hidden></p>
           <div class="form-actions">
             <div class="action-group">
+              <button class="btn" onclick="saveCurrentTranslationSelectionAsNote()">存为选区笔记</button>
               <button class="btn" onclick="askSinglePaperAboutSelection()">就此段提问</button>
               <button id="runTransBtn" class="btn btn-primary" onclick="runSelectionTranslation()">翻译</button>
             </div>
@@ -202,11 +334,12 @@
         <div id="readerPageTextPane"></div>
       </div>
 
-      <!-- 单篇子面板 3：仅针对本篇论文的方法、公式推导与图表问答 -->
+      <!-- 单篇子面板 3：针对本篇论文的方法、公式推导与图表问答 -->
       <div id="rsub-paper-qa" class="study-body" hidden>
         <div class="section-box">
           <div class="section-box-header">
             <label class="section-box-title" for="singlePaperQaInput">针对本篇论文提问</label>
+            <label class="inline-check"><input id="singleQaIncludeNotes" type="checkbox" checked /> 结合本篇笔记</label>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
             <button class="btn btn-sm" onclick="presetSingleQA('请结合模型架构与核心主图，梳理这篇论文的核心方法流程。')">核心方法流程</button>
@@ -219,6 +352,19 @@
           </div>
         </div>
         <div id="singlePaperQaResult" aria-live="polite"></div>
+      </div>
+
+      <!-- 单篇子面板 4：本篇论文关联的个人笔记与批注 -->
+      <div id="rsub-notes" class="study-body" hidden>
+        <div class="section-box-header" style="margin-bottom:12px;">
+          <div>
+            <h2>本篇个人笔记</h2>
+            <p class="field-hint" style="margin:2px 0 0;">记录阅读理解，或在左侧 PDF 划选段落/框选图表一键转存</p>
+          </div>
+          <button class="btn btn-sm btn-primary" onclick="openReaderNoteComposer()">新建笔记</button>
+        </div>
+        <div id="readerNoteComposerWrap" hidden></div>
+        <div id="readerNotesList"></div>
       </div>
     </section>
   </main>
@@ -339,6 +485,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

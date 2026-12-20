@@ -1,4 +1,5 @@
 import json
+import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -8,15 +9,25 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+mimetypes.init()
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+
 from app.config import UserApiConfig, bind_user_api_config, get_bound_user_api_config, settings
 from app.database import db_session, init_db, json_loads_safe, now_iso
 from app.prompts import get_prompt_catalog
 from app.schemas import (
     AcademicTranslationRequest,
     ComparisonRequest,
+    HighlightCreateRequest,
     MainFigureUpdateRequest,
+    NoteCreateRequest,
+    NoteQARequest,
+    NoteUpdateRequest,
+    PaperCropRequest,
     PaperMoveRequest,
     QARequest,
+    RegionActionRequest,
     TopicCreate,
     TopicUpdate,
     UserKeyVerifyRequest,
@@ -26,6 +37,19 @@ from app.services.analysis_service import (
     answer_scoped_question,
     run_cross_paper_comparison,
     translate_paper_selection,
+)
+from app.services.notes_service import (
+    analyze_cropped_region,
+    answer_notes_question,
+    create_note,
+    create_paper_highlight,
+    crop_paper_region,
+    delete_note,
+    delete_paper_highlight,
+    get_note,
+    list_notes,
+    list_paper_highlights,
+    update_note,
 )
 from app.services.pdf_parser import (
     delete_paper_completely,
@@ -168,7 +192,8 @@ def list_topics() -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT t.*,
-                   (SELECT COUNT(*) FROM topic_papers tp WHERE tp.topic_id = t.id) AS paper_count
+                   (SELECT COUNT(*) FROM topic_papers tp WHERE tp.topic_id = t.id) AS paper_count,
+                   (SELECT COUNT(*) FROM notes n WHERE n.topic_id = t.id) AS note_count
             FROM topics t
             ORDER BY COALESCE(t.parent_id, 0) ASC, t.id ASC
             """
@@ -182,6 +207,7 @@ def list_topics() -> list[dict[str, Any]]:
             "research_focus": r["research_focus"],
             "tags": json_loads_safe(r["tags_json"], []),
             "paper_count": int(r["paper_count"]),
+            "note_count": int(r["note_count"]),
             "created_at": r["created_at"],
             "updated_at": r["updated_at"],
         }
@@ -503,7 +529,60 @@ def get_raw_pdf_file(paper_id: int):
     )
 
 
-# ==================== 4. 智能阅读与文件夹跨论文智能分析 ====================
+@app.post("/api/papers/{paper_id}/crop")
+def crop_paper_region_endpoint(paper_id: int, payload: PaperCropRequest) -> dict[str, Any]:
+    """根据前端 PDF 矩形框选区域裁剪高清图片并提取区域底层文本。"""
+    try:
+        return crop_paper_region(
+            paper_id=paper_id,
+            page_num=payload.page_num,
+            bbox_1000=payload.bbox_1000,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/crops/{file_name}")
+def get_cropped_image(file_name: str):
+    safe_name = Path(file_name).name
+    if safe_name != file_name:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    target = settings.crop_img_dir / safe_name
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="裁剪图片不存在")
+    return FileResponse(str(target), media_type="image/png")
+
+
+@app.get("/api/papers/{paper_id}/highlights")
+def get_paper_highlights_endpoint(paper_id: int) -> list[dict[str, Any]]:
+    return list_paper_highlights(paper_id)
+
+
+@app.post("/api/papers/{paper_id}/highlights")
+def create_paper_highlight_endpoint(paper_id: int, payload: HighlightCreateRequest) -> dict[str, Any]:
+    try:
+        return create_paper_highlight(
+            paper_id=paper_id,
+            page_num=payload.page_num,
+            selection_mode=payload.selection_mode,
+            selected_text=payload.selected_text,
+            rects=payload.rects,
+            color=payload.color,
+            note_id=payload.note_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/highlights/{highlight_id}")
+def delete_paper_highlight_endpoint(highlight_id: int) -> dict[str, Any]:
+    ok = delete_paper_highlight(highlight_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="高亮不存在")
+    return {"deleted": True, "highlight_id": highlight_id}
+
+
+# ==================== 4. 智能阅读、个人笔记与跨论文智能分析 ====================
 
 @app.post("/api/reading/translate")
 def academic_translate_endpoint(payload: AcademicTranslationRequest) -> dict[str, Any]:
@@ -512,7 +591,22 @@ def academic_translate_endpoint(payload: AcademicTranslationRequest) -> dict[str
         text=payload.text,
         paper_id=payload.paper_id,
         page_num=payload.page_num,
+        target_lang=payload.target_lang,
     )
+
+
+@app.post("/api/reading/region-action")
+def region_action_endpoint(payload: RegionActionRequest) -> dict[str, Any]:
+    """智能阅读功能：针对 PDF 矩形框选裁剪区域执行多模态翻译或深度讲解。"""
+    try:
+        return analyze_cropped_region(
+            paper_id=payload.paper_id,
+            page_num=payload.page_num,
+            bbox_1000=payload.bbox_1000,
+            action=payload.action,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/analysis/qa")
@@ -525,6 +619,96 @@ def qa_endpoint(payload: QARequest) -> dict[str, Any]:
             topic_id=payload.topic_id,
             paper_ids=payload.paper_ids,
             focus_page=payload.focus_page,
+            include_notes=payload.include_notes,
+            top_k=payload.top_k,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/notes")
+def list_notes_endpoint(
+    topic_id: int | None = Query(default=None),
+    paper_id: int | None = Query(default=None),
+    source_type: str | None = Query(default=None),
+    keyword: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    return list_notes(
+        topic_id=topic_id,
+        paper_id=paper_id,
+        source_type=source_type,
+        keyword=keyword,
+    )
+
+
+@app.post("/api/notes")
+def create_note_endpoint(payload: NoteCreateRequest) -> dict[str, Any]:
+    try:
+        return create_note(
+            title=payload.title,
+            content_markdown=payload.content_markdown,
+            source_type=payload.source_type,
+            selection_mode=payload.selection_mode,
+            topic_id=payload.topic_id,
+            paper_id=payload.paper_id,
+            paper_ids=payload.paper_ids,
+            page_num=payload.page_num,
+            selected_text=payload.selected_text,
+            question=payload.question,
+            crop_image_url=payload.crop_image_url,
+            bbox_1000=payload.bbox_1000,
+            citations=payload.citations,
+            tags=payload.tags,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/notes/{note_id}")
+def get_note_endpoint(note_id: int) -> dict[str, Any]:
+    note = get_note(note_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="笔记不存在")
+    return note
+
+
+@app.put("/api/notes/{note_id}")
+def update_note_endpoint(note_id: int, payload: NoteUpdateRequest) -> dict[str, Any]:
+    fields_set = payload.model_fields_set
+    try:
+        return update_note(
+            note_id=note_id,
+            title=payload.title,
+            content_markdown=payload.content_markdown,
+            topic_id=payload.topic_id,
+            paper_id=payload.paper_id,
+            page_num=payload.page_num,
+            tags=payload.tags,
+            update_topic_id="topic_id" in fields_set,
+            update_paper_id="paper_id" in fields_set,
+            update_page_num="page_num" in fields_set,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/notes/{note_id}")
+def delete_note_endpoint(note_id: int) -> dict[str, Any]:
+    ok = delete_note(note_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="笔记不存在")
+    return {"deleted": True, "note_id": note_id}
+
+
+@app.post("/api/notes/qa")
+def notes_qa_endpoint(payload: NoteQARequest) -> dict[str, Any]:
+    """基于个人笔记与关联原文证据进行联合 RAG 问答。"""
+    try:
+        return answer_notes_question(
+            question=payload.question,
+            topic_id=payload.topic_id,
+            note_ids=payload.note_ids,
+            include_paper_evidence=payload.include_paper_evidence,
             top_k=payload.top_k,
         )
     except ValueError as exc:
@@ -548,6 +732,10 @@ def compare_endpoint(payload: ComparisonRequest) -> dict[str, Any]:
 @app.get("/api/analysis/history")
 def list_qa_history(topic_id: int | None = Query(default=None), limit: int = Query(default=20, le=100)) -> list[dict[str, Any]]:
     with db_session() as conn:
+        topic_map = {
+            int(t["id"]): t["name"]
+            for t in conn.execute("SELECT id, name FROM topics").fetchall()
+        }
         if topic_id is not None:
             rows = conn.execute(
                 "SELECT * FROM qa_history WHERE topic_id = ? ORDER BY id DESC LIMIT ?",
@@ -562,6 +750,7 @@ def list_qa_history(topic_id: int | None = Query(default=None), limit: int = Que
         {
             "id": int(r["id"]),
             "topic_id": r["topic_id"],
+            "topic_name": topic_map.get(int(r["topic_id"]), "未指定专题") if r["topic_id"] is not None else "全局范围",
             "scope_type": r["scope_type"],
             "paper_ids": json_loads_safe(r["paper_ids_json"], []),
             "question": r["question"],

@@ -45,6 +45,7 @@ class AcademicTranslationRequest(BaseModel):
     text: str = Field(..., min_length=1, description="用户在 PDF 阅读器中选中或输入的英文/学术文本")
     paper_id: int | None = None
     page_num: int | None = None
+    target_lang: str = Field(default="auto", description="auto | zh | en | bilingual")
 
 
 class QARequest(BaseModel):
@@ -53,6 +54,7 @@ class QARequest(BaseModel):
     paper_ids: list[int] = Field(default_factory=list)
     focus_page: int | None = None
     question: str = Field(..., min_length=1)
+    include_notes: bool = False
     top_k: int = Field(default=8, ge=2, le=20)
 
 
@@ -63,3 +65,71 @@ class ComparisonRequest(BaseModel):
     focus_aspect: str = Field(
         default="基于9大统一语义字段全面比较研究问题、核心方法、模型架构、实验可比性、优势与局限性"
     )
+
+
+NoteSourceType = Literal["manual", "selection", "qa", "comparison"]
+
+
+class NoteCreateRequest(BaseModel):
+    title: str = Field(default="")
+    content_markdown: str = Field(default="")
+    source_type: NoteSourceType = "manual"
+    selection_mode: Literal["", "text", "rect"] = ""
+    topic_id: int | None = None
+    paper_id: int | None = None
+    paper_ids: list[int] = Field(default_factory=list)
+    page_num: int | None = Field(default=None, ge=1)
+    selected_text: str = Field(default="")
+    question: str = Field(default="")
+    crop_image_url: str = Field(default="")
+    bbox_1000: list[float] = Field(default_factory=list)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+
+
+class NoteUpdateRequest(BaseModel):
+    title: str | None = None
+    content_markdown: str | None = None
+    topic_id: int | None = None
+    paper_id: int | None = None
+    page_num: int | None = None
+    tags: list[str] | None = None
+
+
+class NoteQARequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    topic_id: int | None = None
+    note_ids: list[int] = Field(default_factory=list)
+    include_paper_evidence: bool = True
+    top_k: int = Field(default=6, ge=1, le=20)
+
+
+class PaperCropRequest(BaseModel):
+    page_num: int = Field(..., ge=1)
+    bbox_1000: list[float] = Field(
+        ...,
+        min_length=4,
+        max_length=4,
+        description="归一化裁剪区域 [ymin, xmin, ymax, xmax] (0~1000)",
+    )
+
+
+class RegionActionRequest(BaseModel):
+    paper_id: int
+    page_num: int = Field(..., ge=1)
+    bbox_1000: list[float] = Field(..., min_length=4, max_length=4)
+    action: Literal["translate", "explain"] = "explain"
+    crop_image_url: str = Field(default="")
+    extracted_text: str = Field(default="")
+
+
+class HighlightCreateRequest(BaseModel):
+    page_num: int = Field(..., ge=1)
+    selection_mode: Literal["text", "rect"] = "text"
+    selected_text: str = Field(default="")
+    rects: list[list[float]] = Field(
+        default_factory=list,
+        description="归一化矩形列表 [[x, y, w, h], ...] (0~1)",
+    )
+    color: str = Field(default="amber")
+    note_id: int | None = None

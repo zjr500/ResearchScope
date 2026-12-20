@@ -148,6 +148,49 @@ CREATE TABLE IF NOT EXISTS qa_history (
     created_at TEXT NOT NULL,
     FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER,
+    paper_id INTEGER,
+    paper_ids_json TEXT NOT NULL DEFAULT '[]',
+    page_num INTEGER,
+    source_type TEXT NOT NULL DEFAULT 'manual',
+    selection_mode TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    content_markdown TEXT NOT NULL DEFAULT '',
+    selected_text TEXT NOT NULL DEFAULT '',
+    question TEXT NOT NULL DEFAULT '',
+    crop_image_path TEXT NOT NULL DEFAULT '',
+    bbox_json TEXT NOT NULL DEFAULT '[]',
+    citations_json TEXT NOT NULL DEFAULT '[]',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    embedding_json TEXT NOT NULL DEFAULT '[]',
+    embedding_model TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE,
+    FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notes_topic ON notes(topic_id);
+CREATE INDEX IF NOT EXISTS idx_notes_paper ON notes(paper_id);
+
+CREATE TABLE IF NOT EXISTS paper_highlights (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    paper_id INTEGER NOT NULL,
+    page_num INTEGER NOT NULL,
+    selection_mode TEXT NOT NULL DEFAULT 'text',
+    selected_text TEXT NOT NULL DEFAULT '',
+    rects_json TEXT NOT NULL DEFAULT '[]',
+    color TEXT NOT NULL DEFAULT 'amber',
+    note_id INTEGER,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE,
+    FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_highlights_paper_page ON paper_highlights(paper_id, page_num);
 """
 
 
@@ -179,7 +222,73 @@ def init_db(db_path: Path | None = None) -> None:
             conn.execute(
                 "ALTER TABLE topics ADD COLUMN parent_id INTEGER REFERENCES topics(id) ON DELETE CASCADE"
             )
+
+        notes_cols = {row["name"] for row in conn.execute("PRAGMA table_info(notes)")}
+        migrated_legacy_notes = False
+        if notes_cols and "content_markdown" not in notes_cols:
+            conn.execute("PRAGMA legacy_alter_table = ON;")
+            conn.execute("ALTER TABLE notes RENAME TO notes_legacy_backup;")
+            conn.execute("PRAGMA legacy_alter_table = OFF;")
+            migrated_legacy_notes = True
+
+        # 若历史迁移曾导致 paper_highlights 外键指向临时表，安全重建并保留已有高亮
+        hl_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='paper_highlights'"
+        ).fetchone()
+        repair_highlights_fk = bool(hl_sql_row and "notes_legacy_backup" in (hl_sql_row["sql"] or ""))
+        if repair_highlights_fk:
+            conn.execute("PRAGMA legacy_alter_table = ON;")
+            conn.execute("ALTER TABLE paper_highlights RENAME TO paper_highlights_fk_backup;")
+            conn.execute("PRAGMA legacy_alter_table = OFF;")
+
         conn.executescript(SCHEMA_SQL)
+
+        if migrated_legacy_notes:
+            conn.execute(
+                """
+                INSERT INTO notes (
+                    id, topic_id, paper_id, paper_ids_json, page_num, source_type, selection_mode,
+                    title, content_markdown, selected_text, question, crop_image_path,
+                    bbox_json, citations_json, tags_json, embedding_json, embedding_model,
+                    created_at, updated_at
+                )
+                SELECT
+                    id,
+                    topic_id,
+                    paper_id,
+                    CASE WHEN paper_id IS NOT NULL THEN '[' || paper_id || ']' ELSE '[]' END,
+                    linked_page,
+                    'manual',
+                    '',
+                    title,
+                    COALESCE(content, ''),
+                    COALESCE(linked_quote, ''),
+                    '',
+                    '',
+                    '[]',
+                    COALESCE(citations_json, '[]'),
+                    COALESCE(tags_json, '[]'),
+                    '[]',
+                    '',
+                    created_at,
+                    updated_at
+                FROM notes_legacy_backup;
+                """
+            )
+            conn.execute("DROP TABLE notes_legacy_backup;")
+
+        if repair_highlights_fk:
+            conn.execute(
+                """
+                INSERT INTO paper_highlights (
+                    id, paper_id, page_num, selection_mode, selected_text, rects_json, color, note_id, created_at
+                )
+                SELECT
+                    id, paper_id, page_num, selection_mode, selected_text, rects_json, color, note_id, created_at
+                FROM paper_highlights_fk_backup;
+                """
+            )
+            conn.execute("DROP TABLE paper_highlights_fk_backup;")
 
 
 def json_loads_safe(raw: str | None, default: Any) -> Any:
