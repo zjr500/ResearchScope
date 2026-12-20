@@ -5,39 +5,104 @@ from typing import Any
 from app.database import db_session, now_iso
 from app.prompts import build_system_prompt, load_prompt_md
 from app.services.ai_client import ai_client, parse_json_from_text
+from app.services.notes_service import retrieve_relevant_notes
 from app.services.retriever import resolve_scope_papers
 from app.services.verifier import verify_citations_and_answer
 from tools import execute_tool_call, get_paper_summary, search_paper_content
+
+
+_TARGET_LANG_INSTRUCTIONS: dict[str, str] = {
+    "auto": "自动识别源语言：英文译为符合学科规范的学术中文，中文译为地道英文学术论文表达",
+    "zh": "统一译为符合中文计算机与自然科学写作规范的学术中文",
+    "en": "统一译为地道、严谨的英文学术论文表达（Academic English）",
+    "bilingual": "按自然句或段落输出『中英双语对照』（每段先保留整理断行后的原文，换行紧跟对应学术译文）",
+}
+
+
+def _format_coverage_manifest(coverage: dict[str, Any]) -> str:
+    ready_lines = [
+        f"- 已纳入：[P{p['id']}] 《{p['title']}》"
+        for p in (coverage.get("ready_papers") or [])
+    ]
+    skipped_lines = [
+        f"- 未纳入：[P{p['id']}] 《{p['title']}》（原因：解析状态为 {p.get('parse_status', '未就绪')}{'，' + p['parse_error'] if p.get('parse_error') else ''}）"
+        for p in (coverage.get("skipped_papers") or [])
+    ]
+    parts = [
+        f"目标请求共 {coverage.get('requested_count', 0)} 篇，已就绪纳入 {coverage.get('covered_count', 0)} 篇："
+    ]
+    parts.extend(ready_lines or ["- 暂无已就绪论文"])
+    if skipped_lines:
+        parts.extend(skipped_lines)
+    return "\n".join(parts)
+
+
+def _load_recent_qa_history_context(topic_id: int | None, ready_ids: list[int], limit: int = 3) -> str:
+    with db_session() as conn:
+        if topic_id is not None:
+            rows = conn.execute(
+                "SELECT question, answer, paper_ids_json FROM qa_history WHERE topic_id = ? ORDER BY id DESC LIMIT ?",
+                (topic_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT question, answer, paper_ids_json FROM qa_history ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+    if not rows:
+        return "（当前为首轮提问，无历史对话）"
+    turns = []
+    for idx, r in enumerate(reversed(rows), start=1):
+        ans_short = re.sub(r"\s+", " ", (r["answer"] or "").strip())[:280]
+        turns.append(f"[轮次 {idx}] 用户问：{r['question']} | 系统答摘要（关联论文 {r['paper_ids_json']}）：{ans_short}")
+    return "\n".join(turns)
 
 
 def translate_paper_selection(
     text: str,
     paper_id: int | None = None,
     page_num: int | None = None,
+    target_lang: str = "auto",
 ) -> dict[str, Any]:
     """智能阅读功能：论文选区学术翻译（使用 `prompts/academic_translation.md`）。"""
     clean_text = text.strip()
     paper_ctx = "未指定论文"
     if paper_id is not None:
         with db_session() as conn:
-            row = conn.execute("SELECT title FROM papers WHERE id = ?", (paper_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT p.title, sf.research_problem, sf.core_method
+                FROM papers p
+                LEFT JOIN paper_structured_fields sf ON sf.paper_id = p.id
+                WHERE p.id = ?
+                """,
+                (paper_id,),
+            ).fetchone()
             if row:
-                paper_ctx = f"《{row['title']}》" + (f" 第 {page_num} 页" if page_num else "")
+                domain_parts = [f"《{row['title']}》" + (f" 第 {page_num} 页" if page_num else "")]
+                if row["research_problem"] and row["research_problem"] not in {"未提取", "未报告"}:
+                    domain_parts.append(f"研究问题：{row['research_problem'][:120]}")
+                if row["core_method"] and row["core_method"] not in {"未提取", "未报告"}:
+                    domain_parts.append(f"核心方法术语：{row['core_method'][:120]}")
+                paper_ctx = " | ".join(domain_parts)
+
+    lang_instruction = _TARGET_LANG_INSTRUCTIONS.get(target_lang or "auto", _TARGET_LANG_INSTRUCTIONS["auto"])
 
     if not ai_client.is_configured:
         return {
             "mode": "fallback_no_key",
             "paper_context": paper_ctx,
             "source_text": clean_text,
-            "translation": f"【未填个人 API Key · 本地演示提示】填入个人 API Key 后将调用大模型精准翻译以下选区：\n{clean_text}",
+            "translation": f"【未填个人 API Key · 本地演示提示】填入个人 API Key 后将按「{lang_instruction}」调用大模型翻译：\n{clean_text}",
             "key_terms": [],
-            "sentence_notes": "点击右上角「🔑 个人 API Key 设置」填入密钥即可启用实时学术翻译。",
+            "sentence_notes": "点击右上角「API 设置」填入个人密钥即可启用实时学术翻译。",
         }
 
     prompt = load_prompt_md(
         "academic_translation.md",
         {
             "PAPER_CONTEXT": paper_ctx,
+            "TARGET_LANG": lang_instruction,
             "SELECTED_TEXT": clean_text[:4000],
         },
     )
@@ -120,6 +185,7 @@ def answer_scoped_question(
     topic_id: int | None = None,
     paper_ids: list[int] | None = None,
     focus_page: int | None = None,
+    include_notes: bool = False,
     top_k: int = 8,
 ) -> dict[str, Any]:
     """
@@ -164,6 +230,7 @@ def answer_scoped_question(
         for p in coverage["ready_papers"]
     )
     focus_ctx = f"paper_ids={ready_ids}, focus_page={focus_page or '未指定'}"
+    recent_history = _load_recent_qa_history_context(topic_id, ready_ids)
 
     plan = _heuristic_plan_tools(question, ready_ids, focus_page, top_k)
     if ai_client.is_configured:
@@ -175,6 +242,7 @@ def answer_scoped_question(
                     "SCOPE_TYPE": scope_type,
                     "FOCUS_CONTEXT": focus_ctx,
                     "FOLDER_PAPERS_BRIEF": papers_brief,
+                    "RECENT_HISTORY": recent_history,
                     "USER_QUERY": question,
                 },
             )
@@ -184,12 +252,44 @@ def answer_scoped_question(
                 temperature=0.0,
             )
             parsed_orch = parse_json_from_text(orch_raw, default=None)
-            if isinstance(parsed_orch, dict) and isinstance(parsed_orch.get("tool_calls"), list) and parsed_orch["tool_calls"]:
-                plan = {
-                    "intent": str(parsed_orch.get("intent") or plan["intent"]),
-                    "reasoning": str(parsed_orch.get("reasoning") or ""),
-                    "tool_calls": parsed_orch["tool_calls"][:4],
-                }
+            if isinstance(parsed_orch, dict):
+                if parsed_orch.get("needs_clarification") and str(parsed_orch.get("clarification_question") or "").strip():
+                    clarify_q = str(parsed_orch["clarification_question"]).strip()
+                    return {
+                        "question": question,
+                        "answer_markdown": f"为确保精准定位文献范围，请补充说明：{clarify_q}",
+                        "mode": "clarification",
+                        "agent_trace": {
+                            "intent": str(parsed_orch.get("intent") or "clarification"),
+                            "reasoning": str(parsed_orch.get("reasoning") or "需要用户澄清目标范围"),
+                            "prompt_used": "orchestrator.md",
+                            "tool_calls": [],
+                        },
+                        "coverage": coverage,
+                        "matched_notes": [],
+                        "citations": [],
+                        "verification": {
+                            "overall_level": "no_citations",
+                            "message": "主控路由检测到指代或范围存在歧义，等待补充说明。",
+                            "total_citations": 0,
+                            "verified_count": 0,
+                            "weak_count": 0,
+                            "out_of_scope_count": 0,
+                            "invalid_count": 0,
+                            "insufficient_evidence": False,
+                        },
+                    }
+                raw_target_pids = parsed_orch.get("target_paper_ids")
+                if isinstance(raw_target_pids, list):
+                    scoped_targets = [int(x) for x in raw_target_pids if str(x).isdigit() and int(x) in ready_ids]
+                    if scoped_targets:
+                        ready_ids = scoped_targets
+                if isinstance(parsed_orch.get("tool_calls"), list):
+                    plan = {
+                        "intent": str(parsed_orch.get("intent") or plan["intent"]),
+                        "reasoning": str(parsed_orch.get("reasoning") or ""),
+                        "tool_calls": parsed_orch["tool_calls"][:4] or plan["tool_calls"],
+                    }
         except Exception:
             pass
 
@@ -227,7 +327,8 @@ def answer_scoped_question(
                     "args": t_args,
                 }
             )
-            evidence_blocks.append(f"### 工具 `{t_name}` 返回结果：\n{serialized[:7000]}")
+            truncation_note = "\n（结果过长，以下仅为前 7000 字符，不代表完整内容。）" if len(serialized) > 7000 else ""
+            evidence_blocks.append(f"### 工具 `{t_name}` 返回结果：{truncation_note}\n{serialized[:7000]}")
         except Exception as exc:
             executed_traces.append({"tool": t_name, "args": t_args, "error": str(exc)})
 
@@ -245,11 +346,30 @@ def answer_scoped_question(
                 + json.dumps(retrieved_chunks_for_fallback, ensure_ascii=False, indent=2)[:6000]
             )
 
+    matched_notes: list[dict[str, Any]] = []
+    if include_notes:
+        matched_notes = retrieve_relevant_notes(
+            query=question,
+            topic_id=topic_id,
+            paper_ids=ready_ids if scope_type != "topic" else None,
+            top_k=4,
+        )
+        if matched_notes:
+            notes_text = "\n\n".join(
+                f"- [个人笔记 N{n['id']}《{n['title']}》 | {n['source_label']}]：{n['content_markdown'][:800]}"
+                for n in matched_notes
+            )
+            evidence_blocks.append(f"### 关联个人笔记参考：\n{notes_text[:4000]}")
+
     intent = plan["intent"]
     prompt_file_used = (
         "academic_translation.md"
         if intent == "academic_translation"
-        else ("multi_paper_analysis.md" if intent == "multi_paper_analysis" else "paper_qa.md")
+        else (
+            "paper_summary.md"
+            if intent == "paper_summary"
+            else ("multi_paper_analysis.md" if intent == "multi_paper_analysis" else "paper_qa.md")
+        )
     )
 
     agent_trace = {
@@ -274,13 +394,40 @@ def answer_scoped_question(
             terms_md = "\n".join(
                 f"- **{t.get('term', '')}**：{t.get('explanation', '')}" for t in (tr.get("key_terms") or [])
             )
-            answer_md = tr["translation"] + (f"\n\n#### 专业术语释义\n{terms_md}" if terms_md else "")
+            answer_md = tr["translation"] + (f"\n\n#### 专业术语译名对照\n{terms_md}" if terms_md else "")
+        elif intent == "paper_summary" and len(ready_ids) == 1:
+            sum_prompt = load_prompt_md(
+                "paper_summary.md",
+                {
+                    "SUMMARY_SCOPE": f"针对用户请求「{question[:80]}」的单篇/章节/选区总结",
+                    "PAPER_PAGES_CONTENT": "\n\n".join(evidence_blocks)[:24000],
+                },
+            )
+            llm_raw = ai_client.call_llm_chat(user_prompt=sum_prompt, system_prompt=build_system_prompt())
+            parsed = parse_json_from_text(llm_raw, default=None)
+            if isinstance(parsed, dict) and parsed.get("summary_markdown"):
+                answer_md = str(parsed["summary_markdown"])
+                evs = parsed.get("field_evidences") or {}
+                for f_key, ev in evs.items():
+                    if isinstance(ev, dict) and ev.get("page") and ev.get("quote"):
+                        raw_citations.append(
+                            {
+                                "paper_id": ready_ids[0],
+                                "page": ev["page"],
+                                "section": ev.get("section", f_key),
+                                "claim": f"结构化要素：{f_key}",
+                                "quote": ev["quote"],
+                            }
+                        )
+            else:
+                answer_md = llm_raw
         elif intent == "multi_paper_analysis" and len(ready_ids) >= 2:
             summaries = get_paper_summary(allowed_paper_ids=ready_ids, paper_ids=ready_ids)
             mp_prompt = load_prompt_md(
                 "multi_paper_analysis.md",
                 {
                     "FOCUS_ASPECT": question,
+                    "COVERAGE_MANIFEST": _format_coverage_manifest(coverage),
                     "ALL_STRUCTURED_PAYLOAD": json.dumps(summaries, ensure_ascii=False, indent=2),
                     "EXTRA_CHUNKS_PAYLOAD": "\n\n".join(evidence_blocks)[:14000],
                 },
@@ -297,6 +444,7 @@ def answer_scoped_question(
             qa_prompt = load_prompt_md(
                 "paper_qa.md",
                 {
+                    "RECENT_HISTORY": recent_history,
                     "USER_QUERY": question,
                     "TOOL_EVIDENCE_CONTEXT": "\n\n".join(evidence_blocks)[:24000],
                 },
@@ -395,6 +543,7 @@ def answer_scoped_question(
         "mode": mode,
         "agent_trace": agent_trace,
         "coverage": coverage,
+        "matched_notes": matched_notes,
         "citations": verified["citations"],
         "verification": verified["summary"],
     }
@@ -576,6 +725,7 @@ def run_cross_paper_comparison(
             "multi_paper_analysis.md",
             {
                 "FOCUS_ASPECT": focus_aspect,
+                "COVERAGE_MANIFEST": _format_coverage_manifest(coverage),
                 "ALL_STRUCTURED_PAYLOAD": all_structured_payload,
                 "EXTRA_CHUNKS_PAYLOAD": extra_chunks_payload,
             },
