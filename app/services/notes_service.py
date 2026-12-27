@@ -314,6 +314,10 @@ def update_note(
         next_page_num = page_num if update_page_num else existing["page_num"]
 
         norm_pids = json_loads_safe(existing["paper_ids_json"], [])
+        if update_paper_id:
+            old_pid = existing["paper_id"]
+            if old_pid is not None and old_pid != next_paper_id:
+                norm_pids = [pid for pid in norm_pids if int(pid) != int(old_pid)]
         if next_paper_id is not None and int(next_paper_id) not in norm_pids:
             norm_pids.insert(0, int(next_paper_id))
 

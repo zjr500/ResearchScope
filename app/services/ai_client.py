@@ -5,7 +5,7 @@ import math
 import re
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import dashscope
 from openai import OpenAI
@@ -159,6 +159,61 @@ class ResearchAIClient:
             temperature=temperature,
         )
         return strip_reasoning_tags(completion.choices[0].message.content or "")
+
+    def call_llm_chat_stream(
+        self,
+        user_prompt: str,
+        system_prompt: str = "你是一位严谨的科研文献分析助手，所有结论必须忠实于提供的论文原文证据。",
+        temperature: float = 0.2,
+    ) -> Iterator[str]:
+        """流式调用语言模型，逐块 yield 干净的正文增量（自动过滤 <think>...</think> 推理标签）。"""
+        client = self._get_openai_client()
+        stream = client.chat.completions.create(
+            model=settings.get_effective_llm_model(),
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=temperature,
+            stream=True,
+        )
+        in_think = False
+        pending = ""
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            piece = getattr(delta, "content", None) or ""
+            if not piece:
+                continue
+            pending += piece
+            while pending:
+                if in_think:
+                    end_idx = pending.find("</think>")
+                    if end_idx == -1:
+                        pending = pending[-10:]
+                        break
+                    pending = pending[end_idx + len("</think>") :]
+                    in_think = False
+                    continue
+                start_idx = pending.find("<think>")
+                if start_idx != -1:
+                    if start_idx > 0:
+                        yield pending[:start_idx]
+                    pending = pending[start_idx + len("<think>") :]
+                    in_think = True
+                    continue
+                safe_len = len(pending)
+                for k in range(1, min(len("<think>"), len(pending)) + 1):
+                    if "<think>".startswith(pending[-k:]):
+                        safe_len = len(pending) - k
+                        break
+                if safe_len > 0:
+                    yield pending[:safe_len]
+                    pending = pending[safe_len:]
+                break
+        if pending and not in_think:
+            yield pending
 
     def embed_texts(self, texts: list[str], batch_size: int = 10) -> tuple[list[list[float]], str]:
         """

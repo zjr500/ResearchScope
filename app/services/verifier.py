@@ -172,19 +172,40 @@ def verify_citations_and_answer(
                 continue
 
             merged_page_text = f"{page_row['vlm_markdown']}\n{page_row['raw_pdf_text']}"
-            if quote:
+            has_explicit_quote = bool(quote)
+            matched_from_structured = False
+            if has_explicit_quote:
                 support_score = compute_quote_support_score(quote, merged_page_text)
+                if support_score < 0.55:
+                    sf_row = conn.execute(
+                        """
+                        SELECT research_problem, motivation, core_method, innovation,
+                               architecture, dataset, evaluation, advantages, limitations
+                        FROM paper_structured_fields WHERE paper_id = ?
+                        """,
+                        (pid,),
+                    ).fetchone()
+                    if sf_row:
+                        sf_text = "\n".join(str(sf_row[k] or "") for k in sf_row.keys())
+                        sf_score = compute_quote_support_score(quote, sf_text)
+                        if sf_score >= 0.65:
+                            support_score = sf_score
+                            matched_from_structured = True
                 display_quote = quote
             else:
-                support_score = 0.75
-                display_quote = (page_row["vlm_markdown"] or page_row["raw_pdf_text"] or "")[:160]
+                support_score = 1.0
+                display_quote = ""
 
             if not in_scope:
                 status = "out_of_scope"
                 status_label = "规则拦截：超出当前文件夹范围"
+            elif not has_explicit_quote:
+                status = "verified"
+                status_label = "规则核验：页码有效"
+                verified_count += 1
             elif support_score >= 0.55:
                 status = "verified"
-                status_label = "规则核验：原文对齐通过"
+                status_label = "规则核验：结构化档案对齐通过" if matched_from_structured else "规则核验：原文对齐通过"
                 verified_count += 1
             else:
                 status = "weak_support"
@@ -208,7 +229,7 @@ def verify_citations_and_answer(
             }
             verified_list.append(item)
 
-            if in_scope and len(llm_audit_candidates) < 8:
+            if in_scope and has_explicit_quote and len(llm_audit_candidates) < 8:
                 llm_audit_candidates.append(
                     {
                         "ref_index": idx,
