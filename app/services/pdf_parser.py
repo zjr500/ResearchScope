@@ -661,22 +661,68 @@ def _associate_local_figures_and_tables(pages_data: list[dict[str, Any]]) -> Non
                     entry["section_status"] = status
 
 
+_VENUE_PATTERNS: list[tuple[str, str]] = [
+    ("EMNLP", r"\b(?:Conference on Empirical Methods in Natural Language Processing|EMNLP)\b"),
+    ("ACL", r"\b(?:Annual Meeting of the Association for Computational Linguistics|\bACL\b)\b"),
+    ("NAACL", r"\b(?:North American Chapter of the Association for Computational Linguistics|NAACL)\b"),
+    ("NeurIPS", r"\b(?:Advances in Neural Information Processing Systems|NeurIPS|NIPS)\b"),
+    ("ICLR", r"\b(?:International Conference on Learning Representations|ICLR)\b"),
+    ("ICML", r"\b(?:International Conference on Machine Learning|ICML)\b"),
+    ("CVPR", r"\b(?:Computer Vision and Pattern Recognition|CVPR)\b"),
+    ("ICCV", r"\b(?:International Conference on Computer Vision|ICCV)\b"),
+    ("ECCV", r"\b(?:European Conference on Computer Vision|ECCV)\b"),
+    ("AAAI", r"\b(?:AAAI Conference on Artificial Intelligence|\bAAAI\b)\b"),
+    ("IJCAI", r"\b(?:International Joint Conference on Artificial Intelligence|IJCAI)\b"),
+    ("KDD", r"\b(?:Knowledge Discovery and Data Mining|\bKDD\b)\b"),
+    ("WWW", r"\b(?:The Web Conference|\bWWW\b)\b"),
+    ("SIGIR", r"\bSIGIR\b"),
+    ("OSDI", r"\bOSDI\b"),
+    ("SOSP", r"\bSOSP\b"),
+    ("MLSys", r"\bMLSys\b"),
+    ("NSDI", r"\bNSDI\b"),
+    ("arXiv", r"\barXiv:\s*\d{4}\.\d{4,5}\b"),
+]
+
+
 def _publication_year(pages_data: list[dict[str, Any]]) -> str:
     if not pages_data:
         return ""
+    candidates: list[str] = []
+    raw_head = (pages_data[0].get("raw_pdf_text") or "")[:900]
+    if raw_head:
+        candidates.append(raw_head)
     for block in pages_data[0].get("blocks", []):
-        if block.get("section") not in {"前置信息", "脚注"}:
-            continue
-        text = block.get("content") or ""
+        if block.get("section") in {"前置信息", "脚注"}:
+            candidates.append(block.get("content") or "")
+
+    for text in candidates:
         if re.search(
             r"\b(conference|proceedings|journal|published|copyright|pmlr|arxiv|preprint)\b|"
             r"©\s*(?:19|20)\d{2}|association for computational linguistics|会议|期刊|出版",
             text,
             re.IGNORECASE,
         ):
+            # 优先匹配紧跟在会议/版权/日期处的年份
+            m_copy = re.search(r"(?:©|proceedings\s+of\s+the\s+|,\s*)(19\d{2}|20\d{2})(?!\d)", text, re.IGNORECASE)
+            if m_copy:
+                return m_copy.group(1)
             years = re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", text)
-            if len(set(years)) == 1:
+            if years:
                 return years[0]
+    return ""
+
+
+def _publication_venue(pages_data: list[dict[str, Any]]) -> str:
+    if not pages_data:
+        return ""
+    chunks = [(pages_data[0].get("raw_pdf_text") or "")[:1000]]
+    for block in pages_data[0].get("blocks", []):
+        if block.get("section") in {"前置信息", "脚注"}:
+            chunks.append(block.get("content") or "")
+    header_text = "\n".join(chunks)
+    for venue_name, pattern in _VENUE_PATTERNS:
+        if re.search(pattern, header_text, re.IGNORECASE):
+            return venue_name
     return ""
 
 
@@ -902,6 +948,7 @@ def _heuristic_structured_extract(
         )
 
     year_str = _publication_year(pages_data)
+    venue_str = _publication_venue(pages_data)
     authors_str = _extract_front_matter_authors(pages_data)
 
     summary_md = (
@@ -919,7 +966,7 @@ def _heuristic_structured_extract(
             "title": detected_title,
             "authors": authors_str,
             "year": year_str,
-            "venue": "",
+            "venue": venue_str,
             "abstract": abstract_val,
         },
         "fields": {
@@ -1194,8 +1241,9 @@ def _detect_pymupdf_main_figure_candidates(doc: fitz.Document) -> list[dict[str,
                 }
             )
 
-    # 若前几页没有标准 Figure 1 文字题注，但首页/次页有大尺寸嵌入主图，也作为保底候选
+    # 若前几页没有标准 Figure 1 文字题注，但首页/次页有大尺寸嵌入主图，也作为保底候选并尝试关联同页 Figure 图注
     if not candidates:
+        fig_cap_re = re.compile(r"((?:Figure|Fig\.?)\s*(\d+)\s*[:.\-—][^\n]{8,320})", re.IGNORECASE)
         for idx in range(min(len(doc), 3)):
             page = doc[idx]
             big_imgs = [r for r in _collect_page_visual_elements(page) if r.width > 160 and r.height > 100]
@@ -1203,15 +1251,19 @@ def _detect_pymupdf_main_figure_candidates(doc: fitz.Document) -> list[dict[str,
                 union_r = fitz.Rect(big_imgs[0])
                 for r in big_imgs[1:]:
                     union_r.include_rect(r)
+                page_txt = re.sub(r"\s+", " ", page.get_text("text") or "").strip()
+                m_cap = fig_cap_re.search(page_txt)
+                fig_label = f"Figure {m_cap.group(2)}" if m_cap else "Main Figure"
+                fig_caption = m_cap.group(1)[:320] if m_cap else f"第 {idx + 1} 页核心插图"
                 candidates.append(
                     {
                         "page_num": idx + 1,
-                        "label": "Main Figure",
-                        "caption": f"第 {idx + 1} 页核心插图",
+                        "label": fig_label,
+                        "caption": fig_caption,
                         "rect": union_r,
                         "bbox_1000": _rect_to_bbox1000(union_r, page.rect),
                         "score": 55,
-                        "initial_summary": f"提取自论文第 {idx + 1} 页的核心图形区域",
+                        "initial_summary": fig_caption,
                     }
                 )
                 break
@@ -1315,6 +1367,155 @@ def _extract_and_save_main_figure(
         "main_figure_bbox": best_cand["bbox_1000"],
         "main_figure_analysis": analysis_obj,
     }
+
+
+def analyze_main_figure_on_demand(paper_id: int, force: bool = False) -> dict[str, Any]:
+    """
+    按需 VLM 主图深度导读：仅在用户点击「AI 解读主图」时才调用视觉模型解读 `paper_{id}_main.png`，
+    结果持久化缓存在 `papers.main_figure_analysis_json`，避免上传入库阶段白耗时间。
+    """
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT id, title, main_figure_path, main_figure_page, main_figure_label,
+                   main_figure_caption, main_figure_analysis_json
+            FROM papers WHERE id = ?
+            """,
+            (paper_id,),
+        ).fetchone()
+    if not row:
+        raise ValueError("论文不存在")
+    fig_path_str = row["main_figure_path"] or ""
+    if not fig_path_str or not Path(fig_path_str).exists():
+        raise ValueError("该论文尚未提取核心主图")
+
+    existing = json_loads_safe(row["main_figure_analysis_json"], {})
+    if not force and isinstance(existing, dict) and existing.get("data_flow"):
+        return {"cached": True, "paper": get_paper_detail(paper_id)}
+
+    if not ai_client.is_configured:
+        raise ValueError("请先配置个人 API Key 后再使用 AI 主图深度导读")
+
+    caption = row["main_figure_caption"] or ""
+    prompt = (
+        f"请深度解读论文《{row['title']}》的核心主图（{row['main_figure_label'] or 'Main Figure'}，第 {row['main_figure_page'] or 1} 页）。\n"
+        f"原始图注：{caption[:400]}\n\n"
+        "请严格返回如下 JSON：\n"
+        "{\n"
+        '  "overview": "2~3 句话概括整张图展示的核心框架或核心发现",\n'
+        '  "data_flow": "清晰描述输入 → 核心模块处理 → 输出的数据/信息流向",\n'
+        '  "key_modules": [{"name": "模块名", "role": "该模块在图中的具体作用"}],\n'
+        '  "reading_guide": "建议读者按什么顺序看懂这张图（1~2 句话）"\n'
+        "}"
+    )
+    raw = ai_client.call_vlm_with_image(
+        prompt=prompt,
+        image_path_or_url=fig_path_str,
+        system_prompt=build_system_prompt("学术论文主图视觉精读助手"),
+    )
+    parsed = parse_json_from_text(raw, default=None)
+    if isinstance(parsed, dict) and (parsed.get("overview") or parsed.get("data_flow")):
+        analysis_obj = {
+            "overview": str(parsed.get("overview") or existing.get("overview") or ""),
+            "data_flow": str(parsed.get("data_flow") or ""),
+            "key_modules": parsed.get("key_modules") if isinstance(parsed.get("key_modules"), list) else [],
+            "reading_guide": str(parsed.get("reading_guide") or existing.get("reading_guide") or ""),
+            "vlm_model": settings.get_effective_vlm_model(),
+        }
+    else:
+        analysis_obj = {
+            **existing,
+            "overview": raw[:800] if raw else existing.get("overview", ""),
+            "vlm_model": settings.get_effective_vlm_model(),
+        }
+
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE papers SET main_figure_analysis_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(analysis_obj, ensure_ascii=False), now_iso(), paper_id),
+        )
+    return {"cached": False, "paper": get_paper_detail(paper_id)}
+
+
+def ensure_page_vlm_parsed(paper_id: int, page_num: int) -> dict[str, Any] | None:
+    """
+    问答阶段按需 VLM 睁眼看图：当用户明确询问某张表格/图表/公式所在页时，
+    若该页尚未经过 VLM 精读，当场调一次 VLM 提取标准表格 Markdown 与 LaTeX 公式并永久缓存。
+    """
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT page_num, image_path, raw_pdf_text, vlm_markdown,
+                   figures_tables_json, formulas_json, parse_source
+            FROM paper_pages
+            WHERE paper_id = ? AND page_num = ?
+            """,
+            (paper_id, page_num),
+        ).fetchone()
+    if not row:
+        return None
+
+    src = str(row["parse_source"] or "")
+    if src.startswith("vlm"):
+        return {
+            "page_num": int(row["page_num"]),
+            "vlm_markdown": row["vlm_markdown"] or "",
+            "figures_tables": json_loads_safe(row["figures_tables_json"], []),
+            "formulas": json_loads_safe(row["formulas_json"], []),
+            "cached": True,
+        }
+
+    img_path = row["image_path"] or ""
+    if not ai_client.is_configured or not img_path or not Path(img_path).exists():
+        return None
+
+    try:
+        hint = (row["vlm_markdown"] or row["raw_pdf_text"] or "")[:3500]
+        prompt = _INTERNAL_VLM_PAGE_OCR_INSTRUCTION.replace("[[RAW_TEXT_HINT]]", hint)
+        vlm_raw = ai_client.call_vlm_with_image(
+            prompt=prompt,
+            image_path_or_url=img_path,
+            system_prompt=build_system_prompt(),
+        )
+        parsed_vlm = parse_json_from_text(vlm_raw, default=None)
+        next_md = row["vlm_markdown"] or ""
+        next_ft = json_loads_safe(row["figures_tables_json"], [])
+        next_fm = json_loads_safe(row["formulas_json"], [])
+        if isinstance(parsed_vlm, dict):
+            next_md = parsed_vlm.get("ordered_markdown") or next_md
+            if parsed_vlm.get("figures_tables"):
+                next_ft = parsed_vlm["figures_tables"]
+            if parsed_vlm.get("formulas"):
+                next_fm = parsed_vlm["formulas"]
+        elif vlm_raw:
+            next_md = vlm_raw
+
+        new_source = f"vlm_ondemand:{settings.get_effective_vlm_model()}"
+        with db_session() as conn:
+            conn.execute(
+                """
+                UPDATE paper_pages
+                SET vlm_markdown = ?, figures_tables_json = ?, formulas_json = ?, parse_source = ?
+                WHERE paper_id = ? AND page_num = ?
+                """,
+                (
+                    next_md,
+                    json.dumps(next_ft, ensure_ascii=False),
+                    json.dumps(next_fm, ensure_ascii=False),
+                    new_source,
+                    paper_id,
+                    page_num,
+                ),
+            )
+        return {
+            "page_num": page_num,
+            "vlm_markdown": next_md,
+            "figures_tables": next_ft,
+            "formulas": next_fm,
+            "cached": False,
+        }
+    except Exception:
+        return None
 
 
 def update_paper_main_figure_manually(
@@ -1446,6 +1647,70 @@ def import_pdf_to_topic(file_name: str, pdf_bytes: bytes, topic_id: int | None =
     return {"paper_id": paper_id, "reused": duplicate_in_folder}
 
 
+def _select_key_vlm_pages(
+    pages_data: list[dict[str, Any]],
+    doc: fitz.Document,
+    limit: int = 3,
+) -> list[int]:
+    """
+    按需精选全篇最值得 VLM 视觉精读的最多 `limit` 个关键页（兼顾深度与速度）：
+    1. 核心主图所在页（架构图/流程总览页）；
+    2. 主实验结果大表格所在页（Table 1 / Table 2 / Main Results）；
+    3. 核心方法公式密集页（Method 章节含公式或架构图页）。
+    """
+    if limit <= 0 or not pages_data:
+        return []
+
+    selected: list[int] = []
+
+    # 1. 核心主图候选页
+    fig_cands = _detect_pymupdf_main_figure_candidates(doc)
+    if fig_cands:
+        top_fig_page = int(fig_cands[0]["page_num"])
+        if top_fig_page not in selected:
+            selected.append(top_fig_page)
+
+    # 2. 主实验大表格页
+    best_table_page: tuple[int, int] | None = None
+    for p in pages_data:
+        pno = int(p["page_num"])
+        if pno in selected:
+            continue
+        raw = p.get("raw_pdf_text") or ""
+        score = 0
+        if re.search(r"\bTable\s*[12]\s*[:.]", raw, re.IGNORECASE):
+            score += 40
+        elif re.search(r"\bTable\s*\d+\s*[:.]", raw, re.IGNORECASE):
+            score += 20
+        if re.search(r"\b(main results|overall performance|comparison with baselines|ablation)\b", raw, re.IGNORECASE):
+            score += 25
+        if score > 0 and (best_table_page is None or score > best_table_page[1]):
+            best_table_page = (pno, score)
+    if best_table_page and len(selected) < limit:
+        selected.append(best_table_page[0])
+
+    # 3. 核心方法/公式密集页
+    best_formula_page: tuple[int, int] | None = None
+    for p in pages_data:
+        pno = int(p["page_num"])
+        if pno in selected:
+            continue
+        raw = p.get("raw_pdf_text") or ""
+        if re.search(r"(?:^|\n)\s*(?:references|bibliography|appendix)\b", raw[:300], re.IGNORECASE):
+            continue
+        f_count = len(p.get("formulas") or [])
+        eq_hits = len(re.findall(r"\(\d+\)|∑|∏|∈|∀|θ|π|∇|argmin|argmax|softmax|log\s", raw))
+        score = f_count * 12 + min(eq_hits, 20) * 2
+        if re.search(r"\b(method|methodology|algorithm|formulation|objective|training)\b", raw, re.IGNORECASE):
+            score += 15
+        if score >= 25 and (best_formula_page is None or score > best_formula_page[1]):
+            best_formula_page = (pno, score)
+    if best_formula_page and len(selected) < limit:
+        selected.append(best_formula_page[0])
+
+    return selected[:limit]
+
+
 def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
     """
     执行完整的多模态论文解析流水线：
@@ -1552,6 +1817,53 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
                 }
             )
 
+        # 纯扫描版 PDF 自动兜底 OCR（整篇抽出的纯文字少于 300 字时对前 5 页调 VLM）；原生 PDF 极速入库零 VLM
+        total_raw_chars = sum(len((p.get("raw_pdf_text") or "").strip()) for p in pages_data)
+        is_scanned_pdf = total_pages > 0 and total_raw_chars < 300
+        auto_vlm_limit = (
+            min(5, total_pages)
+            if is_scanned_pdf
+            else (settings.smart_vlm_key_pages if settings.max_vlm_pages_per_paper == 0 else 0)
+        )
+        if use_real_api and auto_vlm_limit > 0:
+            key_vlm_pages = (
+                list(range(1, auto_vlm_limit + 1))
+                if is_scanned_pdf
+                else _select_key_vlm_pages(pages_data, doc, limit=auto_vlm_limit)
+            )
+            pages_by_no = {int(p["page_num"]): p for p in pages_data}
+            for k_idx, kpno in enumerate(key_vlm_pages, start=1):
+                p_entry = pages_by_no.get(kpno)
+                if not p_entry:
+                    continue
+                with db_session() as conn:
+                    conn.execute(
+                        "UPDATE papers SET parse_progress = ?, updated_at = ? WHERE id = ?",
+                        (f"关键页视觉精读 ({k_idx}/{len(key_vlm_pages)} · 第 {kpno} 页)...", now_iso(), paper_id),
+                    )
+                try:
+                    prompt = _INTERNAL_VLM_PAGE_OCR_INSTRUCTION.replace(
+                        "[[RAW_TEXT_HINT]]", (p_entry["ordered_markdown"] or "")[:3500]
+                    )
+                    vlm_raw = ai_client.call_vlm_with_image(
+                        prompt=prompt,
+                        image_path_or_url=p_entry["image_path"],
+                        system_prompt=build_system_prompt(),
+                    )
+                    parsed_vlm = parse_json_from_text(vlm_raw, default=None)
+                    if isinstance(parsed_vlm, dict):
+                        p_entry["ordered_markdown"] = parsed_vlm.get("ordered_markdown") or p_entry["ordered_markdown"]
+                        if parsed_vlm.get("figures_tables"):
+                            p_entry["figures_tables"] = parsed_vlm["figures_tables"]
+                        if parsed_vlm.get("formulas"):
+                            p_entry["formulas"] = parsed_vlm["formulas"]
+                        p_entry["parse_source"] = f"vlm_key:{settings.get_effective_vlm_model()}"
+                    elif vlm_raw:
+                        p_entry["ordered_markdown"] = vlm_raw
+                        p_entry["parse_source"] = f"vlm_key_text:{settings.get_effective_vlm_model()}"
+                except Exception as exc:
+                    vlm_errors.append(f"关键页第 {kpno} 页 VLM 精读降级: {exc}")
+
         _annotate_section_paths(local_pages_data)
         _annotate_section_paths(pages_data)
         _associate_local_figures_and_tables(pages_data)
@@ -1583,36 +1895,80 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
 
         if use_real_api:
             try:
-                assembled_pages = []
-                skip_sections = {"references", "bibliography", "acknowledgements", "acknowledgments", "acknowledgement", "acknowledgment", "参考文献", "致谢"}
+                skip_sec_kw = (
+                    "reference", "bibliography", "acknowledg", "ethics", "broader impact",
+                    "appendix", "supplementary", "参考文献", "致谢", "附录",
+                )
+                secondary_sec_kw = ("related work", "background", "preliminar", "相关工作")
+
+                core_entries: list[tuple[int, str]] = []
+                secondary_entries: list[tuple[int, str]] = []
+                reached_tail = False
+
                 for p in pages_data:
-                    page_parts: list[str] = []
+                    pno = int(p["page_num"])
+                    core_parts: list[str] = []
+                    sec_parts: list[str] = []
                     for blk in p.get("blocks") or []:
                         btype = blk.get("block_type")
-                        sec = _section_name(blk.get("section") or "")
-                        if btype in {"rotated_text", "figure_text", "footnote"} or sec in skip_sections:
-                            continue
+                        sec_raw = (blk.get("section") or "").strip()
+                        sec_low = _section_name(sec_raw)
                         content = (blk.get("content") or "").strip()
-                        if not content:
+                        if not content or btype in {"rotated_text", "figure_text", "footnote"}:
                             continue
-                        if btype == "heading":
-                            page_parts.append(f"## {content}")
+                        if any(k in sec_low for k in skip_sec_kw):
+                            if btype == "heading" and any(k in sec_low for k in ("reference", "bibliography", "appendix", "参考文献", "附录")):
+                                reached_tail = True
+                            continue
+                        if reached_tail and btype != "heading":
+                            continue
+                        if reached_tail and btype == "heading":
+                            if any(k in sec_low for k in ("limitation", "conclusion", "discussion", "局限", "结论")):
+                                reached_tail = False
+                            else:
+                                continue
+
+                        line = f"## {content}" if btype == "heading" else content
+                        if any(k in sec_low for k in secondary_sec_kw):
+                            sec_parts.append(line)
                         else:
-                            page_parts.append(content)
-                    page_body = "\n".join(page_parts).strip() or (p.get("ordered_markdown") or "")
-                    if not page_body:
-                        continue
+                            core_parts.append(line)
+
                     ft_desc = ""
-                    if p["figures_tables"]:
+                    if p["figures_tables"] and core_parts:
                         ft_desc = "\n[本页图表信息]: " + json.dumps(p["figures_tables"], ensure_ascii=False)
-                    assembled_pages.append(
-                        f"=== [Page {p['page_num']}] ===\n{page_body[:3500]}{ft_desc}"
+                    if core_parts:
+                        core_entries.append((pno, f"=== [Page {pno}] ===\n" + "\n".join(core_parts) + ft_desc))
+                    if sec_parts:
+                        secondary_entries.append((pno, f"=== [Page {pno} · Related/Background] ===\n" + "\n".join(sec_parts)))
+
+                # 核心章节（摘要/引言/方法/实验/结论与局限性）全部保留原文，仅在剩余预算充裕时补充次要章节
+                max_budget = 48000
+                chosen: list[tuple[int, str]] = list(core_entries)
+                used_chars = sum(len(txt) for _, txt in chosen)
+                for pno, txt in secondary_entries:
+                    if used_chars + len(txt) + 4 <= max_budget:
+                        chosen.append((pno, txt))
+                        used_chars += len(txt) + 2
+                chosen.sort(key=lambda x: x[0])
+                combined_content = "\n\n".join(txt for _, txt in chosen)
+                if len(combined_content) > max_budget:
+                    # 极端超长论文保头保尾（确保摘要/方法与文末 Limitations/Conclusion 均完整保留）
+                    head_cut = int(max_budget * 0.72)
+                    tail_cut = max_budget - head_cut - 40
+                    combined_content = (
+                        combined_content[:head_cut]
+                        + "\n\n... [中间部分过长已省略] ...\n\n"
+                        + combined_content[-tail_cut:]
                     )
-                combined_content = "\n\n".join(assembled_pages)[:42000]
+
                 llm_raw = ai_client.call_llm_chat(
                     user_prompt=load_prompt_md(
                         "paper_summary.md",
-                        {"PAPER_PAGES_CONTENT": combined_content},
+                        {
+                            "PAPER_ID": str(paper_id),
+                            "PAPER_PAGES_CONTENT": combined_content,
+                        },
                     ),
                     system_prompt=build_system_prompt(),
                 )
@@ -1630,8 +1986,12 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
         metadata = structured_result.setdefault("metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError("论文结构化 metadata 必须为对象")
-        # 摘要是有明确版面边界的原文，不让语义模型概述或关键词命中覆盖它。
+        # 摘要是有明确版面边界的原文，不让语义模型概述或关键词命中覆盖它；年份与会议名若模型未返回则用本地页眉提取补齐。
         metadata["abstract"] = _extract_abstract(local_pages_data) or _extract_abstract(pages_data)
+        if not (metadata.get("year") or "").strip():
+            metadata["year"] = _publication_year(local_pages_data) or _publication_year(pages_data)
+        if not (metadata.get("venue") or "").strip():
+            metadata["venue"] = _publication_venue(local_pages_data) or _publication_venue(pages_data)
 
         # Step 4: 构建分块并调用 Embedding 模型生成语义向量
         with db_session() as conn:
@@ -1855,6 +2215,27 @@ def run_paper_parsing_pipeline(paper_id: int) -> dict[str, Any]:
                 ),
             )
 
+        # Step 5: 自动同步更新该论文所属专题的三张科研关系图（UC03/UC04/UC05）
+        try:
+            from app.services.graph_service import rebuild_topic_graphs
+
+            with db_session() as conn:
+                tids = {
+                    int(r["tid"])
+                    for r in conn.execute(
+                        """
+                        SELECT folder_id AS tid FROM papers WHERE id = ? AND folder_id IS NOT NULL
+                        UNION
+                        SELECT topic_id AS tid FROM topic_papers WHERE paper_id = ?
+                        """,
+                        (paper_id, paper_id),
+                    ).fetchall()
+                }
+            for tid in tids:
+                rebuild_topic_graphs(tid)
+        except Exception:
+            pass
+
         return get_paper_detail(paper_id)
 
     except Exception as exc:
@@ -2023,9 +2404,19 @@ def move_paper_to_folder(paper_id: int, target_folder_id: int) -> dict[str, Any]
         )
         conn.execute("DELETE FROM topic_papers WHERE paper_id = ?", (paper_id,))
         conn.execute(
+            "DELETE FROM paper_relations WHERE source_paper_id = ? OR target_paper_id = ?",
+            (paper_id, paper_id),
+        )
+        conn.execute(
             "INSERT INTO topic_papers (topic_id, paper_id, added_at) VALUES (?, ?, ?)",
             (target_folder_id, paper_id, now_iso()),
         )
+    try:
+        from app.services.graph_service import rebuild_topic_graph
+
+        rebuild_topic_graph(target_folder_id, use_llm=False)
+    except Exception:
+        pass
     return get_paper_detail(paper_id)  # type: ignore[return-value]
 
 
