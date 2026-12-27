@@ -15,9 +15,10 @@ agent.md
 *.docs
 ~$*
 
-# New documents under docs are submitted as PDF only.
+# New documents under docs are submitted as PDF only (except merged dev notes in Markdown).
 docs/**
 !docs/**/
 !docs/**/*.pdf
 !docs/**/*.PDF
 !docs/**/.gitkeep
+!docs/04_开发与接口笔记/**/*.md
