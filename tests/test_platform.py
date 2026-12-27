@@ -118,9 +118,9 @@ def test_startup_migrates_existing_flat_folders(tmp_path, monkeypatch):
 
 def test_end_to_end_without_api_key_and_graph_sync(isolated_client: TestClient):
     """验证 6 Prompts + 6 Tools 架构、Zotero 文件夹管理、独立主图保存、9 大统一字段对比、选区翻译与论文移动。"""
-    # 0. 校验提示词与工具严格精简为 6 个 + 6 个
+    # 0. 校验提示词与工具数量（7 个提示词 + 6 个工具）
     arch = isolated_client.get("/api/prompts").json()
-    assert len(arch["prompts"]) == 6
+    assert len(arch["prompts"]) == 7
     assert {p["rel_path"] for p in arch["prompts"]} == {
         "base_system_prompt.md",
         "orchestrator.md",
@@ -128,6 +128,7 @@ def test_end_to_end_without_api_key_and_graph_sync(isolated_client: TestClient):
         "paper_summary.md",
         "paper_qa.md",
         "multi_paper_analysis.md",
+        "paper_relation_typing.md",
     }
     assert len(arch["tools"]) == 6
     assert {t["name"] for t in arch["tools"]} == {
@@ -223,7 +224,7 @@ def test_end_to_end_without_api_key_and_graph_sync(isolated_client: TestClient):
     assert len(qa_res["citations"]) >= 1
     assert qa_res["citations"][0]["status"] == "verified"
 
-    # 5. 验证核心创新功能：多论文 9 大统一字段对比与实验可比性分析
+    # 5. 验证核心创新功能：多论文 9 大统一字段对比、4 维结构化判断卡与实验可比性分析
     cmp_res = isolated_client.post(
         "/api/analysis/compare",
         json={"topic_id": f1["id"], "scope_type": "topic"},
@@ -232,6 +233,40 @@ def test_end_to_end_without_api_key_and_graph_sync(isolated_client: TestClient):
     assert len(cmp_res["comparison_rows"]) == 2
     assert expected_9_fields.issubset(set(cmp_res["comparison_rows"][0].keys()))
     assert cmp_res["experimental_comparability"]["is_directly_comparable"] is False
+
+    jc = cmp_res["judgment_cards"]
+    assert len(jc["core_divergences"]) >= 2
+    assert len(jc["tradeoffs_and_selection"]) == 2
+    assert {item["paper_id"] for item in jc["tradeoffs_and_selection"]} == {paper_a_id, paper_b_id}
+    assert len(jc["gaps_and_complementarity"]["common_gaps"]) >= 1
+    assert len(jc["gaps_and_complementarity"]["complementary_opportunities"]) >= 1
+
+    # 5.1 校验 _normalize_judgment_cards 严格过滤越界 paper_id 并对缺失子块精准回退
+    from app.services.analysis_service import _normalize_judgment_cards
+
+    mock_records = [
+        {"paper_id": paper_a_id, "title": "Paper A"},
+        {"paper_id": paper_b_id, "title": "Paper B"},
+    ]
+    cleaned = _normalize_judgment_cards(
+        {
+            "core_divergences": [
+                {
+                    "dimension": "核心机制",
+                    "summary": "两者机制不同",
+                    "paper_positions": [
+                        {"paper_id": paper_a_id, "stance": "树状索引"},
+                        {"paper_id": 999999, "stance": "非法越界论文"},
+                    ],
+                }
+            ],
+            "tradeoffs_and_selection": [],
+        },
+        jc,
+        mock_records,
+    )
+    assert [p["paper_id"] for p in cleaned["core_divergences"][0]["paper_positions"]] == [paper_a_id]
+    assert len(cleaned["tradeoffs_and_selection"]) == 2
 
     # 6. 验证移动论文到文件夹 2，确保文件夹边界严格隔离
     mv_res = isolated_client.post(
@@ -405,6 +440,7 @@ def test_real_api_invocation_format_with_mocked_sdk(isolated_client: TestClient,
     captured_openai_calls = []
     captured_dashscope_calls = []
     monkeypatch.setattr(settings, "max_vlm_pages_per_paper", vlm_pages)
+    monkeypatch.setattr(settings, "smart_vlm_key_pages", 0 if vlm_pages == 0 else 3)
 
     class FakeCompletions:
         def create(self, **kwargs):
@@ -742,7 +778,7 @@ def test_six_prompts_contracts_and_placeholder_rendering(isolated_client: TestCl
     from app.prompts import get_prompt_catalog, load_prompt_md
 
     catalog = get_prompt_catalog()
-    assert len(catalog) == 6
+    assert len(catalog) == 7
     by_id = {item["id"]: item["content"] for item in catalog}
 
     # 1. base_system_prompt 仅包含通用规范，不混入具体翻译或七步讲解流程
@@ -784,6 +820,13 @@ def test_six_prompts_contracts_and_placeholder_rendering(isolated_client: TestCl
                 "EXTRA_CHUNKS_PAYLOAD": "无",
             },
         ),
+        load_prompt_md(
+            "paper_relation_typing.md",
+            {
+                "PAPERS_SUMMARY": "[]",
+                "CANDIDATE_PAIRS": "[]",
+            },
+        ),
     ]
     for text in rendered_samples:
         assert "[[" not in text and "]]" not in text
@@ -795,5 +838,350 @@ def test_six_prompts_contracts_and_placeholder_rendering(isolated_client: TestCl
     )
     assert tr_bi.status_code == HTTPStatus.OK
     assert "中英双语对照" in tr_bi.json()["translation"]
+
+
+def test_unified_affinity_graph_scoring_citation_manual_lock_and_cascade(isolated_client: TestClient):
+    """验证单底图论文亲疏关系图谱：四维算分、共用数据集、References 引用保底、人工修正锁定防覆盖及删论文级联清理。"""
+    import pymupdf
+
+    topic = isolated_client.post("/api/topics", json={"name": "亲疏关系图谱测试专题"}).json()
+    tid = topic["id"]
+
+    pdf_a = _make_sample_pdf_bytes(
+        title="MemTree: Hierarchical Memory for Autonomous Agents",
+        method_name="MemTree",
+        dataset_name="HotpotQA",
+        metric_text="F1",
+    )
+
+    # 构造一篇在 References 中真实引用 MemTree 的论文 B
+    doc_b = pymupdf.open()
+    p1 = doc_b.new_page(width=595, height=842)
+    p1.insert_text((60, 70), "MemGraph: Dynamic Graph Memory over Hierarchical Trees", fontsize=14)
+    p1.insert_text((60, 95), "Bob Chen, Carol Wang, 2025", fontsize=10)
+    p1.insert_text(
+        (60, 125),
+        "Abstract: We address long-term agentic memory retrieval bottlenecks with MemGraph. "
+        "Our method improves hierarchical tree traversal using dynamic graph indexing.",
+        fontsize=10,
+    )
+    p1.insert_text((60, 180), "1. Introduction and Motivation", fontsize=12)
+    p1.insert_text(
+        (60, 200),
+        "Existing hierarchical memory suffers from rigid parent-child routing overhead.",
+        fontsize=10,
+    )
+    p2 = doc_b.new_page(width=595, height=842)
+    p2.insert_text((60, 70), "4. Experiments", fontsize=12)
+    p2.insert_text(
+        (60, 95),
+        "We evaluated MemGraph on the HotpotQA benchmark dataset using Exact Match and F1.",
+        fontsize=10,
+    )
+    p2.insert_text((60, 150), "References", fontsize=12)
+    p2.insert_text(
+        (60, 175),
+        "[1] Alice Smith. MemTree: Hierarchical Memory for Autonomous Agents. NeurIPS, 2024.",
+        fontsize=10,
+    )
+    pdf_b = doc_b.tobytes()
+    doc_b.close()
+
+    pa = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(tid), "auto_parse": "true", "sync_parse": "true"},
+        files={"file": ("memtree.pdf", pdf_a, "application/pdf")},
+    ).json()["paper"]
+    pb = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(tid), "auto_parse": "true", "sync_parse": "true"},
+        files={"file": ("memgraph.pdf", pdf_b, "application/pdf")},
+    ).json()["paper"]
+
+    # 1. GET 读取图谱：应包含 2 个节点和 1 条自动边，命中 HotpotQA 且命中 References 引用（保底 >= 0.50）
+    graph = isolated_client.get(f"/api/topics/{tid}/graph").json()
+    assert len(graph["nodes"]) == 2
+    assert len(graph["edges"]) == 1
+    edge = graph["edges"][0]
+    assert edge["strength"] >= 0.50
+    assert edge["breakdown"]["citation_hit"] is True
+    assert "HotpotQA" in edge["breakdown"]["shared_datasets"]
+    assert edge["evidence_page"] == 2
+    assert edge["is_manual"] is False
+    # 有向引用方向应为 pb (施动/引用方) -> pa (被引方)
+    assert edge["source_paper_id"] == pb["id"]
+    assert edge["target_paper_id"] == pa["id"]
+
+    # 2. 人工修正标签与理由 -> 自动置 is_manual=True
+    edge_id = edge["id"]
+    patched = isolated_client.patch(
+        f"/api/topics/{tid}/graph/relations/{edge_id}",
+        json={
+            "relation_category": "evolution",
+            "relation_label": "痛点改进",
+            "is_directed": True,
+            "strength": 0.91,
+            "rationale": "MemGraph 针对 MemTree 树状路由僵化痛点改用动态图索引。",
+        },
+    )
+    assert patched.status_code == HTTPStatus.OK
+    p_edge = patched.json()["graph"]["edges"][0]
+    assert p_edge["is_manual"] is True
+    assert p_edge["relation_label"] == "痛点改进"
+    assert p_edge["strength"] == 0.91
+
+    # 3. 触发重算 rebuild：人工锁定边应完整保留不被覆盖
+    rebuilt = isolated_client.post(
+        f"/api/topics/{tid}/graph/rebuild",
+        json={"use_llm": False, "min_strength": 0.35},
+    )
+    assert rebuilt.status_code == HTTPStatus.OK
+    r_edges = rebuilt.json()["edges"]
+    assert len(r_edges) == 1
+    assert r_edges[0]["id"] == edge_id
+    assert r_edges[0]["is_manual"] is True
+    assert r_edges[0]["relation_label"] == "痛点改进"
+
+    # 4. 删除边 + 手动新建自定义标签边
+    deleted = isolated_client.delete(f"/api/topics/{tid}/graph/relations/{edge_id}")
+    assert deleted.status_code == HTTPStatus.OK
+    assert len(deleted.json()["graph"]["edges"]) == 0
+
+    created = isolated_client.post(
+        f"/api/topics/{tid}/graph/relations",
+        json={
+            "source_paper_id": pb["id"],
+            "target_paper_id": pa["id"],
+            "relation_category": "complement",
+            "relation_label": "自定义融合",
+            "is_directed": False,
+            "strength": 0.78,
+            "rationale": "手工补充的互补关系。",
+        },
+    )
+    assert created.status_code == HTTPStatus.OK
+    c_edge = created.json()["graph"]["edges"][0]
+    assert c_edge["is_manual"] is True
+    assert c_edge["relation_label"] == "自定义融合"
+    assert c_edge["is_directed"] is False
+    # 无向边规范化为 min(id), max(id)
+    assert c_edge["source_paper_id"] == min(pa["id"], pb["id"])
+    assert c_edge["target_paper_id"] == max(pa["id"], pb["id"])
+
+    # 5. 删除其中一篇论文时，关联边应通过 ON DELETE CASCADE 自动清理
+    del_p = isolated_client.delete(f"/api/papers/{pb['id']}")
+    assert del_p.status_code == HTTPStatus.OK
+    graph_after_del = isolated_client.get(f"/api/topics/{tid}/graph").json()
+    assert len(graph_after_del["nodes"]) == 1
+    assert len(graph_after_del["edges"]) == 0
+
+
+def test_regression_appendix_no_false_citation_and_venue_year_extract():
+    """回归验证：1) References 扫描遇到 Appendix 立即截断，不把附录 Prompt 误判为引用；2) 准确提取 EMNLP/ACL 页眉年份与会议名。"""
+    from app.services.graph_service import _check_one_way_citation
+    from app.services.pdf_parser import _publication_venue, _publication_year
+
+    citing_pages = [
+        {"page_num": 10, "raw_pdf_text": "References\n[1] Someone. Unrelated Paper. 2024.\n"},
+        {
+            "page_num": 15,
+            "raw_pdf_text": (
+                "Appendix A Prompt Templates\n"
+                "You are an agentic memory system learning unified long-term and short-term memory management for agents."
+            ),
+        },
+    ]
+    cited = {
+        "title": "Agentic Memory: Learning Unified Long-Term and Short-Term Memory Management for Large Language Model Agents",
+        "authors": "Yi Yu, Liuyi Yao",
+        "year": "2026",
+    }
+    hit, page, snippet = _check_one_way_citation(citing_pages, cited)
+    assert hit is False
+    assert page is None
+
+    emnlp_pages = [
+        {
+            "raw_pdf_text": "Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing, pages 1-16\nOctober 24-29, 2026 ©2026 ACL",
+            "blocks": [],
+        }
+    ]
+    assert _publication_year(emnlp_pages) == "2026"
+    assert _publication_venue(emnlp_pages) == "EMNLP"
+
+
+def test_agent_orchestrator_direct_vs_selective_retrieval(isolated_client: TestClient, monkeypatch):
+    """验证 Orchestrator Agent 自主决定免检索直译/直答，以及仅选元信息工具时不强制兜底全文检索。"""
+    import app.services.analysis_service as analysis_svc
+
+    topic = isolated_client.post("/api/topics", json={"name": "Agent 路由测试"}).json()
+    pdf_bytes = _make_sample_pdf_bytes("Agentic Routing Paper", "RouteMem", "GSM8K", "Accuracy")
+    paper = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(topic["id"]), "sync_parse": "true"},
+        files={"file": ("route.pdf", pdf_bytes, "application/pdf")},
+    ).json()["paper"]
+
+    search_called = []
+    orig_search = analysis_svc.search_paper_content
+
+    def spy_search(*args, **kwargs):
+        search_called.append((args, kwargs))
+        return orig_search(*args, **kwargs)
+
+    monkeypatch.setattr(analysis_svc, "search_paper_content", spy_search)
+    monkeypatch.setattr(settings, "dashscope_api_key", "sk-mock-key-for-routing-test")
+
+    # 场景 1：Agent 判定为直接翻译（need_retrieval=False），绝不触发全文检索与原文核验
+    def mock_direct_translation_llm(user_prompt: str, system_prompt: str = "", temperature: float = 0.2):
+        if "主控路由" in user_prompt or "Orchestrator" in user_prompt:
+            return json.dumps(
+                {
+                    "task_continuity": "new_task",
+                    "intent": "direct_translation",
+                    "need_retrieval": False,
+                    "need_notes": False,
+                    "need_visual_detail": False,
+                    "resolved_scope": "none",
+                    "target_paper_ids": [],
+                    "needs_clarification": False,
+                    "clarification_question": "",
+                    "reasoning": "用户提供了待翻译句子，无需检索论文库",
+                    "tool_calls": [],
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {"translation": "分层记忆索引架构。", "key_terms": [], "sentence_notes": ""},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(analysis_svc.ai_client, "call_llm_chat", mock_direct_translation_llm)
+    resp1 = isolated_client.post(
+        "/api/analysis/qa",
+        json={
+            "topic_id": topic["id"],
+            "scope_type": "single",
+            "paper_ids": [paper["id"]],
+            "question": "请翻译：hierarchical memory indexing architecture",
+            "include_notes": True,
+        },
+    )
+    assert resp1.status_code == HTTPStatus.OK
+    d1 = resp1.json()
+    assert d1["mode"] == "api_direct"
+    assert d1["verification"]["overall_level"] == "not_applicable"
+    assert d1["citations"] == []
+    assert d1["agent_trace"]["tool_calls"] == []
+    assert len(search_called) == 0
+
+    # 场景 2：Agent 判定仅需 get_paper_metadata，不应强行兜底触发 search_paper_content
+    def mock_metadata_only_llm(user_prompt: str, system_prompt: str = "", temperature: float = 0.2):
+        if "主控路由" in user_prompt or "Orchestrator" in user_prompt:
+            return json.dumps(
+                {
+                    "task_continuity": "new_task",
+                    "intent": "paper_summary",
+                    "need_retrieval": True,
+                    "need_notes": False,
+                    "need_visual_detail": False,
+                    "resolved_scope": "single",
+                    "target_paper_ids": [paper["id"]],
+                    "needs_clarification": False,
+                    "clarification_question": "",
+                    "reasoning": "只需查询论文元信息，无需全文检索",
+                    "tool_calls": [{"tool": "get_paper_metadata", "args": {"paper_ids": [paper["id"]]}}],
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {"answer_markdown": "这篇论文标题是 Agentic Routing Paper。", "citations": [], "insufficient_evidence": False},
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(analysis_svc.ai_client, "call_llm_chat", mock_metadata_only_llm)
+    resp2 = isolated_client.post(
+        "/api/analysis/qa",
+        json={
+            "topic_id": topic["id"],
+            "scope_type": "single",
+            "paper_ids": [paper["id"]],
+            "question": "这篇论文的标题和页数是多少？",
+        },
+    )
+    assert resp2.status_code == HTTPStatus.OK
+    d2 = resp2.json()
+    assert [t["tool"] for t in d2["agent_trace"]["tool_calls"]] == ["get_paper_metadata"]
+    assert len(search_called) == 0
+
+
+def test_sse_stream_qa_and_translation_endpoints(isolated_client: TestClient, monkeypatch):
+    """验证 /api/analysis/qa/stream 与 /api/reading/translate/stream 正确输出 SSE status/delta/done 事件。"""
+    import app.services.analysis_service as analysis_svc
+
+    topic = isolated_client.post("/api/topics", json={"name": "SSE 流式测试"}).json()
+    pdf_bytes = _make_sample_pdf_bytes("Stream Paper", "StreamMem", "GSM8K", "Accuracy")
+    paper = isolated_client.post(
+        "/api/papers/upload",
+        data={"topic_id": str(topic["id"]), "sync_parse": "true"},
+        files={"file": ("stream.pdf", pdf_bytes, "application/pdf")},
+    ).json()["paper"]
+
+    monkeypatch.setattr(settings, "dashscope_api_key", "sk-mock-stream-key")
+
+    def mock_orch(user_prompt: str, system_prompt: str = "", temperature: float = 0.2):
+        return json.dumps(
+            {
+                "task_continuity": "new_task",
+                "intent": "general_qa",
+                "need_retrieval": False,
+                "need_notes": False,
+                "need_visual_detail": False,
+                "resolved_scope": "none",
+                "target_paper_ids": [],
+                "needs_clarification": False,
+                "clarification_question": "",
+                "reasoning": "通用概念问题，免检索直答",
+                "tool_calls": [],
+            },
+            ensure_ascii=False,
+        )
+
+    def mock_stream(user_prompt: str, system_prompt: str = "", temperature: float = 0.2):
+        yield "流式"
+        yield "回答"
+        yield "成功。"
+
+    monkeypatch.setattr(analysis_svc.ai_client, "call_llm_chat", mock_orch)
+    monkeypatch.setattr(analysis_svc.ai_client, "call_llm_chat_stream", mock_stream)
+
+    qa_resp = isolated_client.post(
+        "/api/analysis/qa/stream",
+        json={
+            "topic_id": topic["id"],
+            "scope_type": "single",
+            "paper_ids": [paper["id"]],
+            "question": "什么是注意力机制？",
+        },
+    )
+    assert qa_resp.status_code == HTTPStatus.OK
+    assert "text/event-stream" in qa_resp.headers["content-type"]
+    body = qa_resp.text
+    assert "event: status" in body
+    assert "event: delta" in body
+    assert "event: done" in body
+    assert "流式回答成功。" in body
+
+    tr_resp = isolated_client.post(
+        "/api/reading/translate/stream",
+        json={"text": "Attention is all you need.", "target_lang": "zh"},
+    )
+    assert tr_resp.status_code == HTTPStatus.OK
+    assert "event: delta" in tr_resp.text
+    assert "event: done" in tr_resp.text
+
+
+
+
 
 
