@@ -55,6 +55,7 @@ class QARequest(BaseModel):
     focus_page: int | None = None
     question: str = Field(..., min_length=1)
     include_notes: bool = False
+    reset_history: bool = False
     top_k: int = Field(default=8, ge=2, le=20)
 
 
@@ -65,6 +66,7 @@ class ComparisonRequest(BaseModel):
     focus_aspect: str = Field(
         default="基于9大统一语义字段全面比较研究问题、核心方法、模型架构、实验可比性、优势与局限性"
     )
+    force_refresh: bool = False
 
 
 NoteSourceType = Literal["manual", "selection", "qa", "comparison"]
@@ -133,3 +135,35 @@ class HighlightCreateRequest(BaseModel):
     )
     color: str = Field(default="amber")
     note_id: int | None = None
+
+
+RelationCategory = Literal["evolution", "comparison", "complement", "association"]
+
+
+class GraphRebuildRequest(BaseModel):
+    use_llm: bool = True
+    min_strength: float = Field(default=0.35, ge=0.0, le=1.0)
+
+
+class PaperRelationCreateRequest(BaseModel):
+    source_paper_id: int
+    target_paper_id: int
+    relation_category: RelationCategory = "association"
+    relation_label: str = Field(default="语义相关", min_length=1, max_length=40)
+    is_directed: bool = False
+    strength: float = Field(default=0.75, ge=0.0, le=1.0)
+    rationale: str = Field(default="")
+    evidence_page: int | None = Field(default=None, ge=1)
+    evidence_snippet: str = Field(default="")
+
+
+class PaperRelationUpdateRequest(BaseModel):
+    source_paper_id: int | None = None
+    target_paper_id: int | None = None
+    relation_category: RelationCategory | None = None
+    relation_label: str | None = Field(default=None, min_length=1, max_length=40)
+    is_directed: bool | None = None
+    strength: float | None = Field(default=None, ge=0.0, le=1.0)
+    rationale: str | None = None
+    evidence_page: int | None = Field(default=None, ge=1)
+    evidence_snippet: str | None = None

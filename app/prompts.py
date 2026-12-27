@@ -38,9 +38,15 @@ PROMPT_SPECS: list[dict[str, str]] = [
         "rel_path": "multi_paper_analysis.md",
         "purpose": "复用九大字段的机制级差异对比、五维实验可比性审计、研究脉络梳理、覆盖检查与综合综述",
     },
+    {
+        "id": "paper_relation_typing",
+        "rel_path": "paper_relation_typing.md",
+        "purpose": "跨论文亲疏关系图谱单批 LLM 语义定性（4 主大类 + 9 细标签 + 有向/无向主谓判定 + 一句话理由）",
+    },
 ]
 
 _DEFAULT_PLACEHOLDERS: dict[str, str] = {
+    "PAPER_ID": "1",
     "RECENT_HISTORY": "（当前为首轮交互，暂无历史对话）",
     "TARGET_LANG": "自动识别（英文译为规范学术中文，中文译为地道英文学术表达）",
     "SUMMARY_SCOPE": "全文入库结构化抽取与精读总结",

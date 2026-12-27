@@ -15,10 +15,11 @@ def now_iso() -> str:
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     target = db_path or settings.db_path
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), check_same_thread=False)
+    conn = sqlite3.connect(str(target), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA busy_timeout = 30000;")
     return conn
 
 
@@ -191,6 +192,39 @@ CREATE TABLE IF NOT EXISTS paper_highlights (
 );
 
 CREATE INDEX IF NOT EXISTS idx_highlights_paper_page ON paper_highlights(paper_id, page_num);
+
+CREATE TABLE IF NOT EXISTS paper_relations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id INTEGER NOT NULL,
+    source_paper_id INTEGER NOT NULL,
+    target_paper_id INTEGER NOT NULL,
+    relation_category TEXT NOT NULL DEFAULT 'association',
+    relation_label TEXT NOT NULL DEFAULT '语义相关',
+    is_directed INTEGER NOT NULL DEFAULT 0,
+    strength REAL NOT NULL DEFAULT 0.0,
+    breakdown_json TEXT NOT NULL DEFAULT '{}',
+    rationale TEXT NOT NULL DEFAULT '',
+    evidence_page INTEGER,
+    evidence_snippet TEXT NOT NULL DEFAULT '',
+    is_manual INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (topic_id, source_paper_id, target_paper_id),
+    FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE,
+    FOREIGN KEY (source_paper_id) REFERENCES papers(id) ON DELETE CASCADE,
+    FOREIGN KEY (target_paper_id) REFERENCES papers(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_relations_topic
+    ON paper_relations(topic_id, strength DESC);
+
+CREATE TABLE IF NOT EXISTS comparison_cache (
+    cache_key TEXT PRIMARY KEY,
+    topic_id INTEGER,
+    result_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE
+);
 """
 
 

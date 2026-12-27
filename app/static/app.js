@@ -61,15 +61,15 @@ function maskKeyLocal(k) {
 }
 
 const FIELD_LABELS = {
-  research_problem: "Research Problem | 研究问题",
-  motivation: "Motivation | 研究动机",
-  core_method: "Core Method | 核心方法",
-  innovation: "Innovation | 创新点",
-  architecture: "Architecture | 模型架构",
-  dataset: "Dataset | 数据集",
-  evaluation: "Evaluation | 评价指标及实验结果",
-  advantages: "Advantages | 方法优势",
-  limitations: "Limitations | 局限性",
+  research_problem: "研究问题",
+  motivation: "研究动机",
+  core_method: "核心方法",
+  innovation: "创新点",
+  architecture: "模型架构",
+  dataset: "数据集",
+  evaluation: "评价指标与实验结果",
+  advantages: "方法优势",
+  limitations: "局限性",
 };
 
 function escapeHtml(str) {
@@ -87,6 +87,74 @@ const postJson = (url, body) => apiFetch(url, {
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(body),
 });
+
+async function apiStream(url, payload, { onStatus, onDelta, onDone, onError } = {}) {
+  const userCfg = getLocalUserApiConfig();
+  const headers = new Headers({ "Content-Type": "application/json", Accept: "text/event-stream" });
+  if (userCfg.apiKey) headers.set("X-User-Api-Key", userCfg.apiKey);
+  if (userCfg.openaiBaseUrl) headers.set("X-User-Openai-Base-Url", userCfg.openaiBaseUrl);
+  if (userCfg.vlmModel) headers.set("X-User-Vlm-Model", userCfg.vlmModel);
+  if (userCfg.llmModel) headers.set("X-User-Llm-Model", userCfg.llmModel);
+  if (userCfg.dashscopeUrl) headers.set("X-User-Dashscope-Url", userCfg.dashscopeUrl);
+  if (userCfg.embModel) headers.set("X-User-Embedding-Model", userCfg.embModel);
+
+  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(payload) });
+  if (!res.ok || !res.body) {
+    let detail = `请求失败 (${res.status})`;
+    try {
+      const err = await res.json();
+      if (typeof err.detail === "string") detail = err.detail;
+    } catch (_) {}
+    throw new Error(detail);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let doneData = null;
+
+  const dispatchBlock = (rawBlock) => {
+    const lines = rawBlock.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines = [];
+    for (const line of lines) {
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    if (!dataLines.length) return;
+    let parsed = {};
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch (_) {
+      return;
+    }
+    if (eventName === "status") onStatus?.(parsed.message || "");
+    else if (eventName === "delta") onDelta?.(parsed.text || "");
+    else if (eventName === "done") {
+      doneData = parsed;
+      onDone?.(parsed);
+    } else if (eventName === "error") {
+      const msg = parsed.message || "流式生成失败";
+      onError?.(msg);
+      throw new Error(msg);
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf("\n\n")) !== -1) {
+      const block = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 2);
+      if (block) dispatchBlock(block);
+    }
+  }
+  const rest = buffer.trim();
+  if (rest) dispatchBlock(rest);
+  return doneData;
+}
 
 async function performAction(action, failureLabel, button) {
   if (button?.disabled) return;
@@ -157,25 +225,27 @@ function closeModal(id) {
   el(id).close();
 }
 
-// ==================== 初始化、个人 API Key (BYOK) 与 Agent 提示词预览 ====================
+// ==================== 初始化与个人 API Key (BYOK) ====================
 
 async function refreshApiSettings() {
   const defaults = await apiFetch("/api/settings");
   const localCfg = getLocalUserApiConfig();
-  const status = el("apiStatusText");
-  status.classList.toggle("ready", Boolean(localCfg.apiKey || defaults.has_api_key));
+  const dot = el("apiStatusDot");
+  const btn = el("apiSettingsBtn");
+  const isReady = Boolean(localCfg.apiKey || defaults.has_api_key);
+  if (dot) dot.classList.toggle("ready", isReady);
 
-  if (localCfg.apiKey) {
-    status.textContent = "使用个人 API";
-  } else if (defaults.has_api_key) {
-    status.textContent = "使用服务器 API";
-  } else {
-    status.textContent = "本地演示模式";
+  if (btn) {
+    if (localCfg.apiKey) btn.title = "当前使用你的个人 API Key";
+    else if (defaults.has_api_key) btn.title = "当前使用服务器默认 API Key";
+    else btn.title = "尚未配置 API Key（本地演示模式），点击配置";
   }
 
   document.getElementById("cfgCurrentKeyHint").textContent = localCfg.apiKey
-    ? `当前浏览器已存你的个人密钥：${maskKeyLocal(localCfg.apiKey)}`
-    : "尚未输入你的个人密钥；输入后仅保存在你自己的浏览器本地";
+    ? `当前浏览器已保存你的个人密钥：${maskKeyLocal(localCfg.apiKey)}`
+    : defaults.has_api_key
+      ? "当前已使用服务器默认配置，无需重复输入；也可填写个人 Key 覆盖"
+      : "尚未输入 API Key，输入后仅保存在当前浏览器本地";
   document.getElementById("cfgOpenaiBaseUrl").value = localCfg.openaiBaseUrl || defaults.default_openai_base_url;
   document.getElementById("cfgVlmModel").value = localCfg.vlmModel || defaults.default_vlm_model_name;
   document.getElementById("cfgLlmModel").value = localCfg.llmModel || defaults.default_llm_model_name;
@@ -208,7 +278,7 @@ function saveUserApiSettings() {
   localStorage.setItem(USER_API_STORAGE_KEY, JSON.stringify(newCfg));
   performAction(refreshApiSettings, "无法刷新 API 状态");
   closeModal("apiModal");
-  showToast("个人 API Key 已保存在本地浏览器，后续所有任务自动使用你的 Key");
+  showToast("个人 API Key 已保存在本地浏览器");
 }
 
 async function verifyUserApiKeyOnline() {
@@ -245,45 +315,9 @@ function clearUserApiKey() {
   showToast("已清除本地个人 API Key");
 }
 
-async function openPromptsModal() {
-  await performAction(loadPromptsModal, "无法加载提示词与工具");
-}
-
-async function loadPromptsModal() {
-  const data = await apiFetch("/api/prompts");
-  const prompts = data.prompts || [];
-  const tools = data.tools || [];
-  const body = document.getElementById("promptsCatalogBody");
-
-  const toolsHtml = `
-    <div class="semantic-item">
-      <div class="semantic-label">可用工具</div>
-      ${tools
-        .map(
-          (t) =>
-            `<p><code>tools/${escapeHtml(t.name)}</code>：${escapeHtml(t.description)}</p>`
-        )
-        .join("")}
-    </div>
-  `;
-
-  const promptsHtml = prompts
-    .map(
-      (p) => `
-      <div class="semantic-item">
-        <div class="semantic-item-head">
-          <span class="semantic-label">prompts/${escapeHtml(p.rel_path)}</span>
-          <span class="tag">${escapeHtml(p.id)}</span>
-        </div>
-        <div style="font-size:12.5px;color:#475569;margin-bottom:6px;">职责：${escapeHtml(p.purpose)}</div>
-        <pre class="code-block">${escapeHtml(p.content)}</pre>
-      </div>
-    `
-    )
-    .join("");
-
-  body.innerHTML = toolsHtml + promptsHtml;
-  openModal("promptsModal");
+function closeTopicMenu() {
+  const menu = el("topicManageMenu");
+  if (menu) menu.open = false;
 }
 
 function openImageLightbox(imgUrl, titleText) {
@@ -386,7 +420,8 @@ function renderFolderNavigation() {
   el("emptyLibraryState").style.display = isTopicView && !topic ? "flex" : "none";
   el("activeFolderStage").style.display = isTopicView && topic ? "flex" : "none";
   el("notesStage").style.display = state.libraryView === "notes" ? "flex" : "none";
-  el("historyStage").style.display = state.libraryView === "history" ? "flex" : "none";
+  const histStage = el("historyStage");
+  if (histStage) histStage.style.display = "none";
 
   if (!topic) return;
   el("folderPath").textContent = topic.parent_id ? folderPath(topic.parent_id) : "文献库";
@@ -414,8 +449,8 @@ async function openPersonalNotesStage(topicId = null) {
   if (state.reader) activateLibraryTab(false);
   state.libraryView = "notes";
   if (topicId !== null && topicId !== undefined) {
-    el("notesTopicFilter").value = String(topicId);
-    el("notesQaTopicSelect").value = String(topicId);
+    if (el("notesTopicFilter")) el("notesTopicFilter").value = String(topicId);
+    if (el("notesQaTopicSelect")) el("notesQaTopicSelect").value = String(topicId);
   }
   renderFolderNavigation();
   await loadGlobalNotes();
@@ -449,16 +484,88 @@ function resetFolder(topicId) {
   updateSelectedHint();
 }
 
+function handleChatComposerKeydown(event, submitFn) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    submitFn();
+  }
+}
+
+function autoResizeChatInput(textarea) {
+  if (!textarea) return;
+  textarea.style.height = "auto";
+  textarea.style.height = `${Math.min(140, textarea.scrollHeight)}px`;
+}
+
+function presetFolderQA(question) {
+  const input = el("folderQaInput");
+  if (!input) return;
+  input.value = question;
+  autoResizeChatInput(input);
+  runFolderQA();
+}
+
+async function loadFolderQaHistorySidebar() {
+  const listEl = el("folderQaHistoryList");
+  if (!listEl || !state.currentTopicId) return;
+  try {
+    const items = await apiFetch(`/api/analysis/history?topic_id=${state.currentTopicId}&limit=25`);
+    state.folderQaHistoryCache = items;
+    if (!items.length) {
+      listEl.innerHTML = `<p class="field-hint" style="padding:8px;font-size:12px;">暂无历史对话</p>`;
+      return;
+    }
+    listEl.innerHTML = items
+      .map(
+        (item, idx) => `
+      <button type="button" class="chat-history-item" title="${escapeHtml(item.question)}" onclick="openFolderHistoryRecord(${idx})">
+        <span class="chat-history-item-q">${escapeHtml(item.question)}</span>
+        <span class="chat-history-item-time">${escapeHtml((item.created_at || "").replace("T", " ").slice(5, 16))}</span>
+      </button>`
+      )
+      .join("");
+  } catch (_) {
+    listEl.innerHTML = "";
+  }
+}
+
+function openFolderHistoryRecord(index) {
+  const item = (state.folderQaHistoryCache || [])[index];
+  if (!item) return;
+  const html = renderQaResult(
+    {
+      question: item.question,
+      answer_markdown: item.answer_markdown || "",
+      citations: item.citations || [],
+      matched_notes: [],
+      verification: { overall_level: (item.citations || []).length ? "verified" : "not_applicable", message: "历史记录回看" },
+    },
+    { topic_id: item.topic_id, paper_ids: item.paper_ids || [] }
+  );
+  state.folder.results.folderQa = {
+    pending: false,
+    items: [{ question: item.question, scope: `历史记录 · ${(item.created_at || "").replace("T", " ").slice(0, 16)}`, html }],
+  };
+  syncResult("folderQa");
+}
+
 function switchFolderMode(mode) {
   document.querySelectorAll("[data-fmode]").forEach((button) => setCurrent(button, button.dataset.fmode === mode, "aria-pressed"));
   el("activeFolderStage").querySelectorAll(".folder-subview").forEach((panel) => panel.classList.toggle("active", panel.id === `fmode-${mode}`));
   updateAnalysisActions();
+  if (mode === "compare") {
+    if (typeof renderCompareQueueBar === "function") renderCompareQueueBar();
+    if (typeof loadAffinityGraph === "function") loadAffinityGraph();
+  }
+  if (mode === "folder-qa") {
+    loadFolderQaHistorySidebar();
+  }
 }
 
 function openTopicModal(isEdit = false) {
   state.editingTopicMode = isEdit;
   state.creatingParentId = null;
-  document.getElementById("topicModalTitle").textContent = isEdit ? "编辑领域文件夹" : "新建顶层领域文件夹";
+  document.getElementById("topicModalTitle").textContent = isEdit ? "编辑专题" : "新建专题";
   if (isEdit && state.currentTopicId) {
     const cur = state.topics.find((t) => t.id === state.currentTopicId);
     document.getElementById("topicNameInput").value = cur?.name || "";
@@ -477,7 +584,7 @@ function openSubFolderModal() {
   const cur = state.topics.find((t) => t.id === state.currentTopicId);
   state.editingTopicMode = false;
   state.creatingParentId = state.currentTopicId;
-  document.getElementById("topicModalTitle").textContent = `在「${cur?.name || ""}」下新建子文件夹`;
+  document.getElementById("topicModalTitle").textContent = `在「${cur?.name || ""}」下新建子专题`;
   document.getElementById("topicNameInput").value = "";
   document.getElementById("topicFocusInput").value = "";
   document.getElementById("topicDescInput").value = "";
@@ -489,7 +596,7 @@ async function submitTopicForm() {
   const research_focus = document.getElementById("topicFocusInput").value.trim();
   const description = document.getElementById("topicDescInput").value.trim();
   if (!name) {
-    showToast("请填写文件夹名称");
+    showToast("请填写专题名称");
     return;
   }
   if (state.editingTopicMode && state.currentTopicId) {
@@ -499,7 +606,7 @@ async function submitTopicForm() {
       body: JSON.stringify({ name, research_focus, description }),
     });
     closeModal("topicModal");
-    showToast("文件夹信息已更新");
+    showToast("专题信息已更新");
   } else {
     const created = await apiFetch("/api/topics", {
       method: "POST",
@@ -513,7 +620,7 @@ async function submitTopicForm() {
       }),
     });
     closeModal("topicModal");
-    showToast("文件夹已创建");
+    showToast("专题已创建");
     await loadTopics(created.id);
     return;
   }
@@ -522,7 +629,7 @@ async function submitTopicForm() {
 
 async function deleteCurrentTopic() {
   if (!state.currentTopicId) return;
-  if (!confirm("确定删除该文件夹及其内部所有论文 PDF、主图与笔记数据吗？此操作不可恢复。")) return;
+  if (!confirm("确定删除该专题及其内部所有论文 PDF、主图与笔记数据吗？此操作不可恢复。")) return;
   const topicId = state.currentTopicId;
   const removed = new Set([topicId]);
   for (const id of removed) {
@@ -533,7 +640,7 @@ async function deleteCurrentTopic() {
     if (removed.has(reader.paper.folder_id)) state.readers.delete(id);
   }
   renderDocTabs();
-  showToast("文件夹及其内部数据已清理");
+  showToast("专题及其内部数据已清理");
   await loadTopics();
 }
 
@@ -542,11 +649,13 @@ async function deleteCurrentTopic() {
 function updateSelectedHint() {
   const count = state.selectedPaperIds.size;
   const hiddenCount = count - state.papers.filter((p) => state.selectedPaperIds.has(p.id)).length;
+  const batchBar = el("selectionBatchBar");
+  if (batchBar) batchBar.hidden = count === 0;
   el("selectedCountHint").textContent = count
-    ? `已勾选 ${count} 篇${hiddenCount ? `（${hiddenCount} 篇未显示）` : ""}`
-    : "勾选论文以限定分析范围";
-  el("clearSelectionBtn").hidden = count === 0;
+    ? `已选 ${count} 篇论文${hiddenCount ? `（其中 ${hiddenCount} 篇不在当前筛选结果中）` : ""}`
+    : "";
   el("compareSelectedQuickBtn").hidden = count < 2;
+  renderInlinePaperPickers();
   updateAnalysisActions();
 }
 
@@ -621,27 +730,27 @@ function renderPaperList(keyword = el("paperSearchInput").value.trim()) {
   if (!state.papers.length) {
     container.innerHTML = keyword
       ? `<div class="blank-slate"><h2>没有找到匹配的论文</h2><p>可换个关键词，或清除筛选查看全部论文。</p><button class="btn" onclick="clearPaperSearch()">清除筛选</button></div>`
-      : `<div class="blank-slate"><h2>文件夹里还没有论文</h2><p>上传 PDF 后即可打开阅读。解析完成后，可查看摘要和原文文本。</p><button class="btn btn-primary" ${state.uploading ? "disabled" : ""} onclick="el('pdfUploadInput').click()">上传 PDF</button></div>`;
+      : `<div class="blank-slate"><h2>该专题里还没有论文</h2><p>上传 PDF 后即可点击标题在线阅读，系统会自动解析摘要与核心主图。</p><button class="btn btn-primary" ${state.uploading ? "disabled" : ""} onclick="el('pdfUploadInput').click()">+ 上传 PDF</button></div>`;
     return;
   }
 
   const focusedId = container.contains(document.activeElement) ? document.activeElement.id : "";
   container.innerHTML = `
-    <table class="zotero-table" aria-label="文件夹文献">
+    <table class="zotero-table" aria-label="专题文献">
       <thead><tr>
         <th scope="col" class="check-column"><input id="checkVisible" type="checkbox" aria-label="勾选或取消勾选当前显示的论文" onchange="toggleSelectAllPapers(event.target.checked)" /></th>
-        <th scope="col">标题与作者</th><th scope="col">年份</th><th scope="col">解析状态</th><th scope="col"><span class="sr-only">操作</span></th>
+        <th scope="col">论文标题与作者</th><th scope="col">年份</th><th scope="col">状态</th><th scope="col"><span class="sr-only">操作</span></th>
       </tr></thead>
       <tbody>${state.papers.map((p) => `
         <tr data-paper-id="${p.id}" class="${p.id === state.inspectorId ? "selected" : ""}"
-            onclick="inspectPaper(${p.id})" ondblclick="if (!event.target.closest('button,input')) openPaperDetail(${p.id})">
+            onclick="if (!event.target.closest('button,input')) openPaperDetail(${p.id})">
           <td class="check-column"><input id="checkPaper${p.id}" type="checkbox" aria-label="勾选 ${escapeHtml(p.title)}"
             ${state.selectedPaperIds.has(p.id) ? "checked" : ""} onclick="event.stopPropagation()" onchange="togglePaperCheck(event.target.checked, ${p.id})" /></td>
-          <td><button id="inspectPaper${p.id}" class="paper-title-button" title="${escapeHtml(p.title)}" onclick="event.stopPropagation(); inspectPaper(${p.id})">${escapeHtml(p.title)}</button>
+          <td><button id="readPaper${p.id}" class="paper-title-button" title="点击阅读《${escapeHtml(p.title)}》" onclick="event.stopPropagation(); openPaperDetail(${p.id})">${escapeHtml(p.title)}</button>
             <div class="paper-authors">${escapeHtml(p.authors || p.file_name)}</div></td>
           <td>${escapeHtml(p.year || "—")}</td>
           <td>${parseStatus(p)}</td>
-          <td><button id="readPaper${p.id}" class="text-link-btn read-link" onclick="event.stopPropagation(); openPaperDetail(${p.id})">阅读</button></td>
+          <td><button id="inspectPaper${p.id}" class="text-link-btn" onclick="event.stopPropagation(); inspectPaper(${p.id})">详情</button></td>
         </tr>`).join("")}</tbody>
     </table>`;
   updateTableSelection();
@@ -692,7 +801,52 @@ function clearPaperSelection() {
 function jumpToCompareSelected() {
   el("compareScopeSelect").value = "selected";
   switchFolderMode("compare");
+  renderInlinePaperPickers();
   el("compareScopeSelect").focus();
+}
+
+function jumpToQaSelected() {
+  el("folderQaScopeSelect").value = "selected";
+  switchFolderMode("folder-qa");
+  renderInlinePaperPickers();
+  el("folderQaInput").focus();
+}
+
+function onAnalysisScopeChange(kind) {
+  renderInlinePaperPickers();
+  updateAnalysisActions();
+}
+
+function toggleInlinePaperPick(paperId) {
+  if (state.selectedPaperIds.has(paperId)) state.selectedPaperIds.delete(paperId);
+  else state.selectedPaperIds.add(paperId);
+  updateTableSelection();
+  updateSelectedHint();
+}
+
+function renderInlinePaperPickers() {
+  const entries = Array.from(state.folder.paperTitles.entries());
+  for (const [scopeId, pickerId] of [
+    ["compareScopeSelect", "comparePaperPicker"],
+    ["folderQaScopeSelect", "folderQaPaperPicker"],
+  ]) {
+    const picker = el(pickerId);
+    const scopeEl = el(scopeId);
+    if (!picker || !scopeEl) continue;
+    const isSelectedMode = scopeEl.value === "selected";
+    picker.hidden = !isSelectedMode;
+    if (!isSelectedMode) continue;
+    if (!entries.length) {
+      picker.innerHTML = `<span class="field-hint" style="margin:0;">当前专题暂无论文</span>`;
+      continue;
+    }
+    picker.innerHTML = `<span class="field-hint" style="margin:0 4px 0 0;">点选参与分析的论文：</span>` + entries
+      .map(([id, title]) => {
+        const active = state.selectedPaperIds.has(id);
+        return `<button type="button" class="paper-chip ${active ? "active" : ""}" title="${escapeHtml(title)}" onclick="toggleInlinePaperPick(${id})">${active ? "✓ " : ""}${escapeHtml(title)}</button>`;
+      })
+      .join("");
+  }
 }
 
 function renderInspectorSelection() {
@@ -771,7 +925,7 @@ function openMovePaperModal(paperId) {
   const paper = state.inspectorPaper;
   const others = state.topics.filter((t) => t.id !== paper?.folder_id);
   if (!others.length) {
-    showToast("请先创建另一个文件夹作为移动目标");
+    showToast("请先创建另一个专题作为移动目标");
     return;
   }
   state.movingPaperId = paperId;
@@ -790,7 +944,7 @@ async function confirmMovePaper() {
   if (state.inspectorId === paperId) closeInspector();
   state.selectedPaperIds.delete(paperId);
   closeModal("movePaperModal");
-  showToast("论文已移动到目标文件夹");
+  showToast("论文已移动到目标专题");
   await loadTopics();
 }
 
@@ -800,7 +954,7 @@ async function handlePdfUpload(event) {
   event.target.value = "";
   if (!files.length) return;
   if (!topicId || state.uploading) {
-    showToast("请选择文件夹，并等待当前上传完成");
+    showToast("请选择专题，并等待当前上传完成");
     return;
   }
   state.uploading = true;
@@ -829,7 +983,7 @@ async function handlePdfUpload(event) {
   } finally {
     state.uploading = false;
     el("pdfUploadBtn").disabled = false;
-    el("pdfUploadBtn").textContent = "上传 PDF";
+    el("pdfUploadBtn").textContent = "+ 上传 PDF";
     if (state.folder.paperCount !== null) renderPaperList();
   }
 }
@@ -882,10 +1036,10 @@ function renderDocTabs() {
   el("topDocTabs").innerHTML = `
     <div class="doc-tab ${state.reader ? "" : "active"}"><button id="libraryTab" class="doc-tab-title" ${state.reader ? "" : 'aria-current="true"'} onclick="activateLibraryTab()">文献库</button></div>
     ${Array.from(state.readers.values(), ({ paper }) => `
-      <div class="doc-tab ${state.reader?.paper.id === paper.id ? "active" : ""}">
+      <div class="doc-tab ${state.reader?.paper.id === paper.id ? "active" : ""}" onauxclick="if(event.button===1){event.preventDefault();closeReaderTab(${paper.id});}">
         <button id="readerTab${paper.id}" class="doc-tab-title" title="${escapeHtml(paper.title)}"
           ${state.reader?.paper.id === paper.id ? 'aria-current="true"' : ""} onclick="openPaperDetail(${paper.id})">${escapeHtml(paper.title)}</button>
-        <button class="doc-tab-close" aria-label="关闭 ${escapeHtml(paper.title)}" onclick="closeReaderTab(${paper.id})">关闭</button>
+        <button class="doc-tab-close" title="关闭" aria-label="关闭 ${escapeHtml(paper.title)}" onclick="closeReaderTab(${paper.id})">×</button>
       </div>`).join("")}`;
 }
 
@@ -910,11 +1064,10 @@ function activateLibraryTab(focus = true) {
   state.reader = null;
   el("libraryShell").hidden = false;
   el("readerShell").classList.remove("active");
-  el("pdfNativeFrame").removeAttribute("src");
   renderDocTabs();
   if (state.libraryView === "notes") loadGlobalNotes();
   else if (state.libraryView === "history") loadQaHistory();
-  if (focus) el("libraryTab").focus();
+  if (focus) el("libraryTab")?.focus();
 }
 
 function closeReaderTab(paperId, focus = true) {
@@ -1242,6 +1395,17 @@ function showPdfFloatingMenuAt(anchorBox, isRectMode) {
   menu.style.top = `${Math.round(Math.max(6, top))}px`;
 }
 
+function cleanPdfSelectedText(rawText) {
+  return String(rawText ?? "")
+    .replace(/\r\n/g, "\n")
+    // 合并 PDF 双栏行末英文连字符断词，例如 fun-\ndamental -> fundamental
+    .replace(/([A-Za-z])-\s*\n\s*([A-Za-z])/g, "$1$2")
+    // 保留空行分段，将段落内的单个硬换行转为空格
+    .replace(/([^\n])\n([^\n])/g, "$1 $2")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
 function checkPdfTextLayerSelection() {
   if (!state.reader || state.reader.mode !== "text") return;
   const sel = window.getSelection();
@@ -1253,7 +1417,7 @@ function checkPdfTextLayerSelection() {
   const range = sel.getRangeAt(0);
   if (!textLayer.contains(range.commonAncestorContainer)) return;
 
-  const text = sel.toString().trim();
+  const text = cleanPdfSelectedText(sel.toString());
   if (!text) return;
 
   const stageRect = stage.getBoundingClientRect();
@@ -1427,6 +1591,7 @@ async function handlePdfSelectionAction(action, highlightColor = "yellow") {
       reader.paper = resp.paper;
       renderMainFigureAndStructuredOverview();
       switchReaderSubTab("summary");
+      setPdfViewMode("text");
       await loadPapers();
       showToast("已将框选区域保存为论文核心主图");
     }, "更新主图失败");
@@ -1444,6 +1609,7 @@ async function handlePdfSelectionAction(action, highlightColor = "yellow") {
       if (window.getSelection) window.getSelection().removeAllRanges();
       await runSelectionTranslation();
     } else {
+      setPdfViewMode("text");
       await runRegionTranslation(sel);
     }
     return;
@@ -1458,6 +1624,7 @@ async function handlePdfSelectionAction(action, highlightColor = "yellow") {
       el("singlePaperQaInput").value = `请结合第 ${sel.pageNum} 页上下文，深入讲解这段内容及其中涉及的方法或公式：「${snippet}」`;
       await runSinglePaperQA();
     } else {
+      setPdfViewMode("text");
       await runRegionExplain(sel);
     }
     return;
@@ -1465,6 +1632,7 @@ async function handlePdfSelectionAction(action, highlightColor = "yellow") {
 
   if (action === "note") {
     if (window.getSelection) window.getSelection().removeAllRanges();
+    if (sel.mode === "rect") setPdfViewMode("text");
     switchReaderSubTab("notes");
     await performAction(async () => {
       let cropUrl = "";
@@ -1531,7 +1699,11 @@ function renderMainFigureAndStructuredOverview() {
 
   if (mf.has_main_figure) {
     const analysis = mf.analysis || {};
-    const modules = Array.isArray(analysis.core_modules) ? analysis.core_modules : [];
+    const modules = Array.isArray(analysis.key_modules)
+      ? analysis.key_modules
+      : Array.isArray(analysis.core_modules)
+      ? analysis.core_modules
+      : [];
     const modulesHtml = modules.length
       ? `<div style="margin-top:8px;">
           <strong>核心模块</strong>
@@ -1550,6 +1722,7 @@ function renderMainFigureAndStructuredOverview() {
         <h2>核心主图</h2>
         <div class="action-group">
           <button class="btn btn-sm" onclick="jumpToEvidence(${p.id}, ${mf.page_num || 1}, ${jsArg(mf.caption || "")})">定位第 ${mf.page_num} 页</button>
+          <button class="btn btn-sm btn-primary" onclick="performAction(() => triggerMainFigureVlmAnalysis(${p.id}, ${Boolean(analysis.data_flow)}), '主图解读失败', this)">${analysis.data_flow ? "重新解读主图" : "AI 解读主图"}</button>
           <a class="btn btn-sm" href="${escapeHtml(mf.download_url)}" download>下载主图</a>
         </div>
 
@@ -1625,7 +1798,7 @@ function renderMainFigureAndStructuredOverview() {
     ${summarySectionHtml}${mfHeroHtml}
     <div class="panel-card">
       <div class="panel-card-header">
-        <h2>结构化笔记</h2>
+        <h2>结构化摘要</h2>
       </div>
       <div class="panel-card-body">
         <div class="field-grid">
@@ -1646,8 +1819,7 @@ function renderMainFigureAndStructuredOverview() {
           <span class="semantic-label">${escapeHtml(fLabel)}</span>
           ${pageBtn}
         </div>
-        <div class="semantic-value ${isMissing ? "missing" : ""}">${escapeHtml(val)}</div>
-        ${ev.quote ? `<div class="semantic-quote">原文证据链摘录：${escapeHtml(ev.quote)}</div>` : ""}
+        <div class="semantic-value markdown-body ${isMissing ? "missing" : ""}">${isMissing ? escapeHtml(val) : renderMarkdown(val, true)}</div>
       </div>
     `;
   }
@@ -1656,11 +1828,14 @@ function renderMainFigureAndStructuredOverview() {
   container.innerHTML = structHtml;
 
   function figureForm(page) {
-    return `<div class="action-group figure-form">
-      <label for="manualMfPageInput">主图页码</label>
-      <input id="manualMfPageInput" type="number" min="1" max="${p.page_count}" value="${page}" />
-      <button class="btn btn-sm" ${savingFigure || !p.page_count || isParsing(p) ? "disabled" : ""} onclick="manualReselectMainFigure(this)">${savingFigure ? "正在保存…" : "从该页保存主图"}</button>
-    </div>`;
+    return `<details class="advanced-config" style="margin-top:8px;">
+      <summary>更换主图（也可直接在左侧「框选图表」后设为主图）</summary>
+      <div class="action-group figure-form">
+        <label for="manualMfPageInput">按页码裁剪</label>
+        <input id="manualMfPageInput" type="number" min="1" max="${p.page_count}" value="${page}" />
+        <button class="btn btn-sm" ${savingFigure || !p.page_count || isParsing(p) ? "disabled" : ""} onclick="manualReselectMainFigure(this)">${savingFigure ? "正在保存…" : "从该页保存主图"}</button>
+      </div>
+    </details>`;
   }
 }
 
@@ -1690,6 +1865,7 @@ async function manualReselectMainFigure(button) {
 
 function renderPageLayoutPane(pageObj) {
   const pane = el("readerPageTextPane");
+  if (!pane) return;
   const page = state.reader.page;
   if (pane.renderedPage === pageObj && pane.pageNumber === page) return;
   pane.renderedPage = pageObj;
@@ -1731,15 +1907,12 @@ function renderPageLayoutPane(pageObj) {
     : `<div style="font-size:12.5px;color:#64748b;">本页未提取到显著独立公式。</div>`;
 
   pane.innerHTML = `
-    <section class="section-box">
-      <div class="section-box-header">
-        <h2>第 ${page} 页原文</h2>
-        <button id="usePageSelection" class="btn btn-sm" disabled onmousedown="event.preventDefault()" onclick="captureTextSelection()">使用选中文本</button>
-      </div>
-      <div id="readerSourceText" class="markdown-body">${renderMarkdown(pageObj.vlm_markdown || "本页未提取到正文。")}</div>
-    </section>
-    <details class="section-box"><summary>查看本页图表</summary><div class="field-grid">${ftHtml}</div></details>
-    <details class="section-box"><summary>查看本页公式</summary><div class="field-grid">${formulaHtml}</div></details>
+    <div style="margin-bottom:12px;">
+      <strong style="font-size:13px;">第 ${page} 页正文提取</strong>
+      <div id="readerSourceText" class="markdown-body" style="margin-top:6px;">${renderMarkdown(pageObj.vlm_markdown || "本页未提取到正文。")}</div>
+    </div>
+    <details class="section-box"><summary>本页图表</summary><div class="field-grid">${ftHtml}</div></details>
+    <details class="section-box"><summary>本页公式</summary><div class="field-grid">${formulaHtml}</div></details>
   `;
 }
 
@@ -1795,7 +1968,46 @@ function updateTranslationSourceHint() {
   el("translationSourceHint").textContent = page === null ? "" : `选自本篇第 ${page} 页`;
 }
 
+const copyPayloads = new Map();
+let copySeq = 0;
+
+function registerCopyText(text) {
+  const key = `cp_${++copySeq}`;
+  copyPayloads.set(key, String(text ?? ""));
+  if (copyPayloads.size > 150) {
+    copyPayloads.delete(copyPayloads.keys().next().value);
+  }
+  return key;
+}
+
+async function copyRegisteredText(key, button) {
+  const text = copyPayloads.get(key) || "";
+  if (!text) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    if (button) {
+      const prev = button.textContent;
+      button.textContent = "已复制";
+      setTimeout(() => { button.textContent = prev; }, 1600);
+    }
+  } catch (_) {
+    showToast("复制失败，请手动选中复制");
+  }
+}
+
 function formatTranslationHtml(res) {
+  const copyKey = registerCopyText(res.translation || "");
   const termsHtml = (res.key_terms || []).length
     ? `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed #cbd5e1;font-size:12px;">
         <strong>专业术语释义：</strong>
@@ -1804,7 +2016,10 @@ function formatTranslationHtml(res) {
     : "";
   return `
     <div class="translation-result">
-      <h2>译文</h2>
+      <div class="section-box-header" style="margin-bottom:6px;">
+        <h2 style="margin:0;">译文</h2>
+        <button type="button" class="btn btn-sm" onclick="copyRegisteredText('${copyKey}', this)">复制</button>
+      </div>
       <div class="prose-text">${escapeHtml(res.translation)}</div>
       ${termsHtml}
       ${res.sentence_notes ? `<p class="field-hint">${escapeHtml(res.sentence_notes)}</p>` : ""}
@@ -1843,8 +2058,9 @@ async function runRegionExplain(sel) {
   const reader = state.reader;
   if (!reader || reader.results.singleQa?.pending) return;
   const label = `讲解第 ${sel.pageNum} 页框选区域`;
-  el("singlePaperQaInput").value = label;
-  const result = { pending: true, html: resultNote("正在裁剪框选区域并结合上下文讲解…"), context: label };
+  const prevItems = reader.results.singleQa?.items || [];
+  const item = { question: label, scope: "", html: resultNote("正在裁剪框选区域并结合上下文讲解…") };
+  const result = { pending: true, items: [...prevItems, item] };
   reader.results.singleQa = result;
   syncResult("singleQa");
   try {
@@ -1859,7 +2075,7 @@ async function runRegionExplain(sel) {
       ...res,
       answer_markdown: `${cropMd}${res.answer_markdown}`,
     };
-    result.html = renderQaResult(mergedRes, {
+    item.html = renderQaResult(mergedRes, {
       topic_id: reader.paper.folder_id,
       paper_id: reader.paper.id,
       paper_ids: [reader.paper.id],
@@ -1868,7 +2084,7 @@ async function runRegionExplain(sel) {
       bbox_1000: sel.bbox1000,
     });
   } catch (err) {
-    result.html = resultNote(`框选讲解失败：${err.message}`, true);
+    item.html = resultNote(`框选讲解失败：${err.message}`, true);
   } finally {
     result.pending = false;
     if (state.reader === reader) syncResult("singleQa");
@@ -1891,12 +2107,17 @@ function runSelectionTranslation() {
     return;
   }
   const target_lang = el("translateTargetLang")?.value || "auto";
-  return runResult(
+  return runStreamResult(
     "translation",
-    "/api/reading/translate",
+    "/api/reading/translate/stream",
     { text, paper_id: reader.paper.id, page_num: reader.translationPage, target_lang },
     formatTranslationHtml,
-    `原文：${text.length > 120 ? `${text.slice(0, 120)}…` : text}`
+    "",
+    (accText, statusMsg) => `
+      <div class="translation-result">
+        <h2>译文${statusMsg ? ` <span class="stream-status">${escapeHtml(statusMsg)}</span>` : ""}</h2>
+        <div class="prose-text">${escapeHtml(accText)}<span class="stream-cursor"></span></div>
+      </div>`
   );
 }
 
@@ -1938,18 +2159,37 @@ function askSinglePaperAboutSelection() {
   presetSingleQA(`请结合${page ? `第 ${page} 页` : "这篇论文的"}上下文解释这段话：「${text.replace(/\s+/g, " ")}」`, page);
 }
 
-function presetSingleQA(question, page = null) {
+function presetSingleQA(question, page = null, autoSend = false) {
   state.reader.questionPage = page;
   switchReaderSubTab("paper-qa");
-  el("singlePaperQaInput").value = question;
-  el("singlePaperQaInput").focus();
+  const input = el("singlePaperQaInput");
+  input.value = question;
+  autoResizeChatInput(input);
+  if (autoSend) runSinglePaperQA();
+  else input.focus();
 }
 
-// ==================== Markdown 渲染（支持表格、代码块、框选截图与双向溯源） ====================
+// ==================== Markdown 渲染（支持表格、代码块、LaTeX 公式、框选截图与双向溯源） ====================
+
+function _renderLatex(expr, displayMode) {
+  const clean = String(expr || "").trim();
+  if (!clean) return "";
+  if (typeof window.katex !== "undefined" && typeof window.katex.renderToString === "function") {
+    try {
+      const rendered = window.katex.renderToString(clean, {
+        displayMode: Boolean(displayMode),
+        throwOnError: false,
+        strict: "ignore",
+      });
+      return displayMode ? `<div class="katex-block-wrap">${rendered}</div>` : rendered;
+    } catch (_) {}
+  }
+  return displayMode ? `<pre class="code-block"><code>${escapeHtml(clean)}</code></pre>` : `<code>${escapeHtml(clean)}</code>`;
+}
 
 function renderMarkdown(text, linkCitations = true) {
   const inline = (value) => {
-    const tokens = /(!\[[^\]]*\]\([^)\n]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\[P\d+-p\.?\d+\]|\[N\d+\])/g;
+    const tokens = /(!\[[^\]]*\]\([^)\n]+\)|`[^`\n]+`|\$\$[\s\S]+?\$\$|\\\([\s\S]+?\\\)|\$(?!\s)[^$\n]+?(?<!\s)\$|\*\*[^*\n]+\*\*|\[P\d+-p\.?\d+\]|\[N\d+\])/g;
     return String(value ?? "")
       .split(tokens)
       .map((token, index) => {
@@ -1963,14 +2203,26 @@ function renderMarkdown(text, linkCitations = true) {
           }
           return escapeHtml(token);
         }
+        if (token.startsWith("$$") && token.endsWith("$$") && token.length > 4) {
+          return _renderLatex(token.slice(2, -2), true);
+        }
+        if (token.startsWith("\\(") && token.endsWith("\\)") && token.length > 4) {
+          return _renderLatex(token.slice(2, -2), false);
+        }
+        if (token.startsWith("$") && token.endsWith("$") && token.length > 2) {
+          const inner = token.slice(1, -1);
+          // 排除纯数字金额（如 $100）
+          if (/^\d+(?:[.,]\d+)?$/.test(inner.trim())) return escapeHtml(token);
+          return _renderLatex(inner, false);
+        }
         const rawCite = token.replace(/^`|`$/g, "");
         const pMatch = rawCite.match(/^\[P(\d+)-p\.?(\d+)\]$/);
         if (pMatch && linkCitations) {
-          return `<button class="cite-jump-btn" onclick="jumpToEvidence(${Number(pMatch[1])}, ${Number(pMatch[2])})">P${Number(pMatch[1])}·第 ${Number(pMatch[2])} 页</button>`;
+          return `<button class="cite-jump-btn" onclick="jumpToEvidence(${Number(pMatch[1])}, ${Number(pMatch[2])})">第 ${Number(pMatch[2])} 页原文</button>`;
         }
         const nMatch = rawCite.match(/^\[N(\d+)\]$/);
         if (nMatch && linkCitations) {
-          return `<button class="cite-jump-btn" onclick="openNoteById(${Number(nMatch[1])})">笔记 #${Number(nMatch[1])}</button>`;
+          return `<button class="cite-jump-btn" onclick="openNoteById(${Number(nMatch[1])})">查看关联笔记</button>`;
         }
         if (token.startsWith("`")) return `<code>${escapeHtml(token.slice(1, -1))}</code>`;
         if (token.startsWith("**")) return `<strong>${inline(token.slice(2, -2))}</strong>`;
@@ -1979,15 +2231,23 @@ function renderMarkdown(text, linkCitations = true) {
       .join("");
   };
 
-  const src = String(text ?? "").replace(/\r\n/g, "\n").trim();
+  const src = sanitizePaperIdMentions(String(text ?? "").replace(/\r\n/g, "\n").trim());
   if (!src) return "";
 
-  const segments = src.split(/(```[\s\S]*?```)/g);
+  const segments = src.split(/(```[\s\S]*?```|\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g);
   return segments
     .map((seg, idx) => {
       if (idx % 2 === 1) {
-        const inner = seg.replace(/^```[^\n]*\n?/, "").replace(/```$/, "");
-        return `<pre class="code-block"><code>${escapeHtml(inner)}</code></pre>`;
+        if (seg.startsWith("```")) {
+          const inner = seg.replace(/^```[^\n]*\n?/, "").replace(/```$/, "");
+          return `<pre class="code-block"><code>${escapeHtml(inner)}</code></pre>`;
+        }
+        if (seg.startsWith("$$") && seg.endsWith("$$")) {
+          return _renderLatex(seg.slice(2, -2), true);
+        }
+        if (seg.startsWith("\\[") && seg.endsWith("\\]")) {
+          return _renderLatex(seg.slice(2, -2), true);
+        }
       }
       return seg
         .split(/\n\s*\n/)
@@ -2083,27 +2343,69 @@ function renderCitationCards(citations) {
   if (!citations || !citations.length) {
     return resultNote("暂无可定位的原文出处。");
   }
+
+  // 按 (paper_id, page) 合并收纳，并对重复/高度重叠的原句去重，避免同页铺出多张冗余卡片
+  const groups = new Map();
+  for (const c of citations) {
+    const key = `${c.paper_id ?? "x"}::${c.page ?? "x"}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        paper_id: c.paper_id,
+        paper_title: c.paper_title,
+        page: c.page,
+        items: [],
+        seenQuotes: new Set(),
+      });
+    }
+    const g = groups.get(key);
+    const normQuote = String(c.quote || "").replace(/\s+/g, " ").trim().toLowerCase().slice(0, 80);
+    if (normQuote && g.seenQuotes.has(normQuote)) continue;
+    if (normQuote) g.seenQuotes.add(normQuote);
+    g.items.push(c);
+  }
+
+  const statusRank = { invalid_target: 0, out_of_scope: 1, weak_support: 2, verified: 3 };
+
   return `
     <div class="citations-list">
-      ${citations
-        .map((c) => {
+      ${Array.from(groups.values())
+        .map((g) => {
+          // 取该页内最严格的状态与平均匹配分展示
+          const worst = g.items.reduce(
+            (acc, cur) => ((statusRank[cur.status] ?? 2) < (statusRank[acc.status] ?? 2) ? cur : acc),
+            g.items[0]
+          );
+          const avgScore =
+            g.items.reduce((sum, cur) => sum + (Number(cur.support_score) || 0), 0) / g.items.length;
           const badgeColor =
-            c.status === "verified"
+            worst.status === "verified"
               ? "tag-ok"
-              : c.status === "weak_support"
+              : worst.status === "weak_support"
               ? "tag-warn"
               : "tag-err";
+          const firstJumpQuote = g.items[0]?.quote || "";
+          const countHint = g.items.length > 1 ? ` · 共 ${g.items.length} 处依据` : "";
+
+          const itemsHtml = g.items
+            .map(
+              (c) => `
+              <div style="padding:5px 0;${g.items.length > 1 ? "border-top:1px dashed var(--border);" : ""}">
+                ${c.claim ? `<div style="color:#334155;margin-bottom:3px;font-size:12.5px;">支撑论断：${escapeHtml(c.claim)}</div>` : ""}
+                ${c.quote ? `<div class="semantic-quote">原文摘录：${escapeHtml(c.quote)}</div>` : ""}
+              </div>`
+            )
+            .join("");
+
           return `
             <div class="citation-card">
-              <div class="semantic-item-head">
-                <strong>${escapeHtml(c.paper_title)} · 第 ${escapeHtml(c.page)} 页</strong>
-                <span class="tag ${badgeColor}">${escapeHtml(c.status_label)} (${Math.round((c.support_score || 0) * 100)}%)</span>
+              <div class="semantic-item-head" style="margin-bottom:6px;">
+                <strong>${escapeHtml(g.paper_title)} · 第 ${escapeHtml(g.page)} 页<span style="font-weight:400;color:#64748b;font-size:12px;">${countHint}</span></strong>
+                <span class="tag ${badgeColor}">${escapeHtml(worst.status_label)} (${Math.round(avgScore * 100)}%)</span>
               </div>
-              ${c.claim ? `<div style="color:#334155;margin-bottom:5px;">支撑论断：${escapeHtml(c.claim)}</div>` : ""}
-              <div class="semantic-quote" style="margin-bottom:8px;">原文摘录：${escapeHtml(c.quote || "无")}</div>
+              <div style="margin-bottom:8px;">${itemsHtml}</div>
               ${
-                c.status !== "invalid_target"
-                  ? `<button class="cite-jump-btn" onclick="jumpToEvidence(${c.paper_id}, ${c.page}, ${jsArg(c.quote || "")})">定位原文</button>`
+                worst.status !== "invalid_target"
+                  ? `<button class="cite-jump-btn" onclick="jumpToEvidence(${g.paper_id}, ${g.page}, ${jsArg(firstJumpQuote)})">定位到第 ${escapeHtml(g.page)} 页原文</button>`
                   : ""
               }
             </div>
@@ -2124,7 +2426,7 @@ function renderMatchedNotesCards(notes) {
           (n) => `
         <div class="citation-card">
           <div class="semantic-item-head">
-            <strong>[N${n.id}] ${escapeHtml(n.title)}</strong>
+            <strong>${escapeHtml(n.title)}</strong>
             <span class="tag">${escapeHtml(n.source_label)} · ${escapeHtml(n.topic_name)}</span>
           </div>
           <div style="font-size:12.5px;color:#475569;margin:4px 0 8px;">${escapeHtml(n.excerpt)}</div>
@@ -2145,19 +2447,27 @@ function renderMatchedNotesCards(notes) {
 
 const resultPanels = {
   translation: { area: "selectionTranslateResult", button: "runTransBtn", label: "翻译", reader: true },
-  singleQa: { area: "singlePaperQaResult", button: "singlePaperQaBtn", label: "问答", reader: true },
+  singleQa: { area: "singlePaperQaResult", button: "singlePaperQaBtn", clearBtn: "clearSingleQaBtn", label: "问答", reader: true, stream: true },
   folderQa: {
-    area: "folderQaResultArea", button: "folderQaBtn", label: "问答", scope: "folderQaScopeSelect",
-    hint: "folderQaScopeHint", minimum: 1, intro: "围绕本专题多篇论文与个人笔记提问，回答附带可点击核查的页码出处。",
+    area: "folderQaResultArea", button: "folderQaBtn", clearBtn: "clearFolderQaBtn", label: "问答", scope: "folderQaScopeSelect",
+    hint: "folderQaScopeHint", minimum: 1, stream: true, intro: "围绕本专题多篇论文与个人笔记提问，回答附带可点击核查的页码出处。",
   },
   compare: {
     area: "compareResultArea", button: "compareSubmitBtn", label: "对比", scope: "compareScopeSelect",
-    hint: "compareScopeHint", minimum: 2, intro: "横向比较研究问题、方法架构、数据集指标与局限，支持一键保存为专题笔记。",
+    hint: "compareScopeHint", minimum: 2, intro: "点击上方图谱任意连线「对比这两篇」，或直接点击「开始深度对比」生成 4 维核心判断卡与可折叠 9 字段底表。",
   },
 };
 
 function resultNote(message, error = false) {
   return `<p class="result-note${error ? " error-text" : ""}">${escapeHtml(message)}</p>`;
+}
+
+function clearQaStream(kind) {
+  const panel = resultPanels[kind];
+  const context = panel.reader ? state.reader : state.folder;
+  if (!context) return;
+  delete context.results[kind];
+  syncResult(kind);
 }
 
 function updateAnalysisActions() {
@@ -2167,8 +2477,8 @@ function updateAnalysisActions() {
     const count = selected ? state.selectedPaperIds.size : state.folder.paperCount;
     el(panel.button).disabled = (count ?? 0) < panel.minimum || Boolean(state.folder.results[kind]?.pending);
     el(panel.hint).textContent = count === null ? "正在确认论文范围…"
-      : `${selected ? "已勾选" : "当前专题共"} ${count} 篇${count < panel.minimum
-        ? ` · ${panel.label}至少需要 ${panel.minimum} 篇论文${selected ? "，可返回文献列表勾选" : ""}`
+      : `${selected ? "已指定" : "当前专题共"} ${count} 篇${count < panel.minimum
+        ? ` · ${panel.label}至少需要 ${panel.minimum} 篇论文${selected ? "，可在上方直接点选论文" : ""}`
         : " · 仅已完成解析的论文可纳入分析"}`;
   }
 }
@@ -2178,9 +2488,72 @@ function syncResult(kind) {
   const context = panel.reader ? state.reader : state.folder;
   const result = context?.results[kind];
   const area = el(panel.area);
-  area.innerHTML = result
-    ? `${result.context ? `<p class="result-context">${escapeHtml(result.context)}</p>` : ""}${result.html}`
-    : panel.intro ? `<div class="blank-slate"><h2>${kind === "compare" ? "跨论文对比" : "专题问答"}</h2><p>${panel.intro}</p></div>` : "";
+  if (panel.stream) {
+    const items = result?.items || [];
+    const clearBtn = panel.clearBtn ? el(panel.clearBtn) : null;
+    if (clearBtn) clearBtn.hidden = items.length === 0;
+    if (items.length) {
+      area.innerHTML = items
+        .map(
+          (item) => `
+          <div class="chat-turn">
+            <div class="chat-user-row">
+              <div class="chat-user-col">
+                <div class="chat-user-bubble">${escapeHtml(item.question)}</div>
+                ${item.scope ? `<div class="chat-user-scope">${escapeHtml(item.scope)}</div>` : ""}
+              </div>
+            </div>
+            <div class="chat-ai-row">${item.html}</div>
+          </div>`
+        )
+        .join("");
+      area.scrollTop = area.scrollHeight;
+    } else if (kind === "singleQa") {
+      area.innerHTML = `
+        <div class="chat-empty-state">
+          <h2 class="chat-empty-title">你想问什么？</h2>
+          <p class="chat-empty-sub">围绕这篇论文的方法、公式、图表提问，或直接提问概念</p>
+          <div class="chat-suggestions">
+            <button type="button" class="chat-suggestion-btn" onclick="presetSingleQA('请结合模型架构与核心主图，梳理这篇论文的核心方法流程。', null, true)">
+              <span class="chat-suggestion-title">核心方法流程</span>
+              <span class="chat-suggestion-desc">结合架构与主图梳理整体思路</span>
+            </button>
+            <button type="button" class="chat-suggestion-btn" onclick="presetSingleQA('请列出并逐步推导解释本篇论文中的关键数学公式与符号含义。', null, true)">
+              <span class="chat-suggestion-title">关键公式推导</span>
+              <span class="chat-suggestion-desc">拆解核心公式与变量含义</span>
+            </button>
+            <button type="button" class="chat-suggestion-btn" onclick="presetSingleQA('请总结本篇论文实验表格中的数据集、对比基线与主要结论。', null, true)">
+              <span class="chat-suggestion-title">实验图表解读</span>
+              <span class="chat-suggestion-desc">总结数据集、基线与主要结论</span>
+            </button>
+          </div>
+        </div>`;
+    } else {
+      area.innerHTML = `
+        <div class="chat-empty-state">
+          <h2 class="chat-empty-title">你想问什么？</h2>
+          <p class="chat-empty-sub">围绕当前专题论文与个人笔记自由提问，或直接粘贴文本翻译</p>
+          <div class="chat-suggestions">
+            <button type="button" class="chat-suggestion-btn" onclick="presetFolderQA('请总结当前专题这些论文各自解决的核心研究问题与方法思路。')">
+              <span class="chat-suggestion-title">核心方法概览</span>
+              <span class="chat-suggestion-desc">梳理各篇论文的问题与路线</span>
+            </button>
+            <button type="button" class="chat-suggestion-btn" onclick="presetFolderQA('这些论文分别使用了哪些数据集和评价指标？实验结果如何？')">
+              <span class="chat-suggestion-title">数据集与实验对比</span>
+              <span class="chat-suggestion-desc">汇总评测基准与关键实验结论</span>
+            </button>
+            <button type="button" class="chat-suggestion-btn" onclick="presetFolderQA('当前专题这些论文各自存在哪些局限性？有哪些值得进一步探索的方向？')">
+              <span class="chat-suggestion-title">局限与研究机会</span>
+              <span class="chat-suggestion-desc">提炼共性瓶颈与未来方向</span>
+            </button>
+          </div>
+        </div>`;
+    }
+  } else {
+    area.innerHTML = result
+      ? `${result.context ? `<p class="result-context">${escapeHtml(result.context)}</p>` : ""}${result.html}`
+      : panel.intro ? `<div class="blank-slate"><h2>${kind === "compare" ? "跨论文对比" : "专题问答"}</h2><p>${panel.intro}</p></div>` : "";
+  }
   area.setAttribute("aria-busy", String(Boolean(result?.pending)));
   if (panel.reader) el(panel.button).disabled = Boolean(result?.pending);
   else updateAnalysisActions();
@@ -2190,14 +2563,53 @@ async function runResult(kind, url, payload, render, contextLabel = "") {
   const panel = resultPanels[kind];
   const context = panel.reader ? state.reader : state.folder;
   if (context.results[kind]?.pending) return;
+
+  const startedAt = Date.now();
+  const loadingHtml = () => {
+    const sec = Math.max(1, Math.floor((Date.now() - startedAt) / 1000));
+    return resultNote(`正在${panel.label}（已用时 ${sec} 秒，推理模型思考中请稍候…）`);
+  };
+
+  if (panel.stream) {
+    const prevItems = context.results[kind]?.items || [];
+    const parts = contextLabel.split("\n问题：");
+    const scopeText = parts.length > 1 ? parts[0] : "";
+    const questionText = parts.length > 1 ? parts[1] : contextLabel.replace(/^问题：/, "");
+    const item = { question: questionText, scope: scopeText, html: resultNote(`正在${panel.label}，请稍候…`) };
+    const result = { pending: true, items: [item, ...prevItems] };
+    context.results[kind] = result;
+    syncResult(kind);
+    const timer = setInterval(() => {
+      if (!result.pending) return;
+      item.html = loadingHtml();
+      if (context === (panel.reader ? state.reader : state.folder)) syncResult(kind);
+    }, 1000);
+    try {
+      item.html = render(await postJson(url, payload));
+    } catch (err) {
+      item.html = resultNote(`${panel.label}失败：${err.message}`, true);
+    } finally {
+      clearInterval(timer);
+      result.pending = false;
+      if (context === (panel.reader ? state.reader : state.folder)) syncResult(kind);
+    }
+    return;
+  }
+
   const result = { pending: true, html: resultNote(`正在${panel.label}，请稍候…`), context: contextLabel };
   context.results[kind] = result;
   syncResult(kind);
+  const timer = setInterval(() => {
+    if (!result.pending) return;
+    result.html = loadingHtml();
+    if (context === (panel.reader ? state.reader : state.folder)) syncResult(kind);
+  }, 1000);
   try {
     result.html = render(await postJson(url, payload));
   } catch (err) {
     result.html = resultNote(`${panel.label}失败：${err.message}`, true);
   } finally {
+    clearInterval(timer);
     result.pending = false;
     if (context === (panel.reader ? state.reader : state.folder)) syncResult(kind);
   }
@@ -2230,22 +2642,115 @@ function readQuestion(id) {
   return question;
 }
 
+async function runStreamResult(kind, url, payload, renderDone, contextLabel = "", renderStreaming = null) {
+  const panel = resultPanels[kind];
+  const context = panel.reader ? state.reader : state.folder;
+  if (!context || context.results[kind]?.pending) return;
+
+  const isStreamPanel = Boolean(panel.stream);
+  let targetItem = null;
+  let resultObj = null;
+
+  const statusHtml = (msg) => `<p class="stream-status"><span class="stream-dot"></span>${escapeHtml(msg)}</p>`;
+  const defaultStreamingHtml = (accText, msg) =>
+    accText
+      ? `<div class="panel-card"><div class="panel-card-header"><h2>回答${msg ? ` <span class="stream-status">${escapeHtml(msg)}</span>` : ""}</h2></div><div class="panel-card-body markdown-body">${renderMarkdown(accText, true)}<span class="stream-cursor"></span></div></div>`
+      : statusHtml(msg || `正在${panel.label}，请稍候…`);
+
+  if (isStreamPanel) {
+    const prevItems = context.results[kind]?.items || [];
+    const parts = contextLabel.split("\n问题：");
+    const scopeText = parts.length > 1 ? parts[0] : "";
+    const questionText = parts.length > 1 ? parts[1] : contextLabel.replace(/^问题：/, "");
+    targetItem = { question: questionText, scope: scopeText, html: statusHtml(`正在${panel.label}，请稍候…`) };
+    resultObj = { pending: true, items: [...prevItems, targetItem] };
+  } else {
+    resultObj = { pending: true, html: statusHtml(`正在${panel.label}，请稍候…`), context: contextLabel };
+  }
+
+  context.results[kind] = resultObj;
+  syncResult(kind);
+
+  let accText = "";
+  let currentStatus = "";
+  let gotDone = false;
+  const isStillCurrent = () => context === (panel.reader ? state.reader : state.folder);
+  const paintStreaming = () => {
+    const html = (renderStreaming || defaultStreamingHtml)(accText, currentStatus);
+    if (isStreamPanel) targetItem.html = html;
+    else resultObj.html = html;
+    if (!isStillCurrent()) return;
+
+    const area = el(panel.area);
+    if (isStreamPanel && area) {
+      const rows = area.querySelectorAll(".chat-ai-row");
+      const lastRow = rows[rows.length - 1];
+      if (lastRow) {
+        const nearBottom = area.scrollHeight - area.scrollTop - area.clientHeight < 90;
+        lastRow.innerHTML = html;
+        if (nearBottom) area.scrollTop = area.scrollHeight;
+        return;
+      }
+    }
+    syncResult(kind);
+  };
+
+  try {
+    await apiStream(url, payload, {
+      onStatus: (msg) => {
+        currentStatus = msg;
+        paintStreaming();
+      },
+      onDelta: (piece) => {
+        accText += piece;
+        currentStatus = "";
+        paintStreaming();
+      },
+      onDone: (finalData) => {
+        gotDone = true;
+        const html = renderDone(finalData);
+        if (isStreamPanel) targetItem.html = html;
+        else resultObj.html = html;
+        if (isStillCurrent()) syncResult(kind);
+      },
+    });
+    if (!gotDone && accText) {
+      const html = renderDone({ answer_markdown: accText, translation: accText, citations: [], verification: { overall_level: "not_applicable" } });
+      if (isStreamPanel) targetItem.html = html;
+      else resultObj.html = html;
+    }
+  } catch (err) {
+    const errHtml = resultNote(`${panel.label}失败：${err.message}`, true);
+    if (isStreamPanel) targetItem.html = errHtml;
+    else resultObj.html = errHtml;
+  } finally {
+    resultObj.pending = false;
+    if (isStillCurrent()) syncResult(kind);
+  }
+}
+
 function runFolderQA() {
   const scope = folderAnalysisScope("folderQa");
   if (!scope) return;
   const question = readQuestion("folderQaInput");
   if (!question) return;
+  const input = el("folderQaInput");
+  input.value = "";
+  autoResizeChatInput(input);
   const includeNotes = Boolean(el("folderQaIncludeNotes")?.checked);
+  const resetHistory = !(state.folder.results.folderQa?.items?.length);
   const topicId = state.currentTopicId;
-  return runResult(
+  return runStreamResult(
     "folderQa",
-    "/api/analysis/qa",
-    { ...scope.payload, question, include_notes: includeNotes },
-    (res) =>
-      renderQaResult(res, {
+    "/api/analysis/qa/stream",
+    { ...scope.payload, question, include_notes: includeNotes, reset_history: resetHistory },
+    (res) => {
+      loadFolderQaHistorySidebar();
+      return renderQaResult(res, {
         topic_id: topicId,
         paper_ids: res.coverage?.ready_paper_ids || scope.payload.paper_ids || [],
-      }),
+      });
+    },
     `${scope.label}\n问题：${question}`
   );
 }
@@ -2253,17 +2758,22 @@ function runFolderQA() {
 function runSinglePaperQA() {
   const question = readQuestion("singlePaperQaInput");
   if (!question) return;
+  const input = el("singlePaperQaInput");
+  input.value = "";
+  autoResizeChatInput(input);
   const { paper, questionPage } = state.reader;
   const includeNotes = Boolean(el("singleQaIncludeNotes")?.checked);
-  return runResult(
+  const resetHistory = !(state.reader.results.singleQa?.items?.length);
+  return runStreamResult(
     "singleQa",
-    "/api/analysis/qa",
+    "/api/analysis/qa/stream",
     {
       topic_id: paper.folder_id,
       scope_type: "single",
       paper_ids: [paper.id],
       focus_page: questionPage,
       include_notes: includeNotes,
+      reset_history: resetHistory,
       question,
     },
     (res) =>
@@ -2278,7 +2788,7 @@ function runSinglePaperQA() {
 }
 
 function renderCoverage(res) {
-  if (!res.coverage) return "";
+  if (!res.coverage || res.verification?.overall_level === "not_applicable") return "";
   const skipped = res.coverage.skipped_papers || [];
   return `<div class="verification-banner ${escapeHtml(res.verification.overall_level)}">
     <strong>原文核验</strong>
@@ -2301,8 +2811,6 @@ function buildQaNoteMarkdown(question, answerMarkdown, citations) {
 }
 
 function renderQaResult(res, saveMeta = {}) {
-  const trace = res.agent_trace || {};
-  const tools = (trace.tool_calls || []).map((item) => escapeHtml(item.tool)).join("、");
   const saveKey = registerSavableNotePayload({
     source_type: "qa",
     title: res.question || "AI 问答记录",
@@ -2317,25 +2825,98 @@ function renderQaResult(res, saveMeta = {}) {
     citations: res.citations || [],
   });
 
+  const copyKey = registerCopyText(res.answer_markdown || "");
+  const isDirectMode = res.verification?.overall_level === "not_applicable";
+  const citeCount = (res.citations || []).length;
+  const citationsDrawer = !isDirectMode && citeCount > 0
+    ? `<details class="qa-citations-drawer">
+        <summary>查看原文出处 (${citeCount})</summary>
+        <div style="margin-top:8px;">${renderCitationCards(res.citations)}</div>
+      </details>`
+    : "";
   return `
     <div class="panel-card">
       <div class="panel-card-header">
         <h2>回答</h2>
-        <button class="btn btn-sm" onclick="saveGeneratedResultAsNote('${saveKey}', this)">保存为笔记</button>
+        <div class="action-group">
+          <button type="button" class="btn btn-sm" onclick="copyRegisteredText('${copyKey}', this)">复制</button>
+          <button type="button" class="btn btn-sm" onclick="saveGeneratedResultAsNote('${saveKey}', this)">保存为笔记</button>
+        </div>
       </div>
       <div class="panel-card-body markdown-body">${renderMarkdown(res.answer_markdown, true)}</div>
     </div>
-    ${renderCoverage(res)}
     ${renderMatchedNotesCards(res.matched_notes)}
-    <h2>原文出处</h2>
-    ${renderCitationCards(res.citations)}
-    ${trace.prompt_used ? `<details class="trace"><summary>查看处理过程</summary>
-      <p>提示词：${escapeHtml(trace.prompt_used)}；工具：${tools || "无"}。</p></details>` : ""}
+    ${citationsDrawer}
   `;
+}
+
+function shortPaperLabelFromTitle(title, pid) {
+  const raw = String(title || "").trim();
+  if (!raw) return `论文 ${pid}`;
+  const colonIdx = raw.search(/[:：]/);
+  if (colonIdx > 0 && colonIdx <= 20) return raw.slice(0, colonIdx).trim();
+  return raw.length > 18 ? `${raw.slice(0, 18)}…` : raw;
+}
+
+function buildPaperShortNameMap(rows = []) {
+  const map = new Map();
+  for (const r of rows || []) {
+    if (r?.paper_id) map.set(Number(r.paper_id), shortPaperLabelFromTitle(r.paper_title, r.paper_id));
+  }
+  for (const [id, title] of state.folder.paperTitles.entries()) {
+    if (!map.has(Number(id))) map.set(Number(id), shortPaperLabelFromTitle(title, id));
+  }
+  if (typeof affinityState !== "undefined" && affinityState?.data?.nodes) {
+    for (const n of affinityState.data.nodes) {
+      if (n?.id && n.short_label) map.set(Number(n.id), n.short_label);
+    }
+  }
+  return map;
+}
+
+function sanitizePaperIdMentions(rawText, nameMap = null) {
+  const map = nameMap || buildPaperShortNameMap();
+  return String(rawText ?? "")
+    // 去掉紧贴书名号前的 [P6]《LoRA》 或 P6《LoRA》
+    .replace(/(?<![A-Za-z0-9_])\[?P(\d+)\]?\s*(?=《)/g, "")
+    // 把其余孤立的 [P6] 或 P6（不含 -p.页码）替换为真实论文简称
+    .replace(/(?<![A-Za-z0-9_])\[?P(\d+)\](?!-p\.?\d)|(?<![A-Za-z0-9_\[])P(\d+)(?!\d|-p\.?\d)/g, (m, g1, g2) => {
+      const id = Number(g1 || g2);
+      return map.has(id) ? map.get(id) : m;
+    });
+}
+
+function renderInlineEvidenceText(text, nameMap = null) {
+  const map = nameMap || buildPaperShortNameMap();
+  const normalized = sanitizePaperIdMentions(text, map);
+  const tokens = /(\$\$[\s\S]+?\$\$|\$(?!\s)[^$\n]+?(?<!\s)\$|`[^`\n]+`|\*\*[^*\n]+\*\*|\[P\d+-p\.?\d+\])/g;
+  return normalized
+    .split(tokens)
+    .map((token, idx) => {
+      if (idx % 2 === 0) return escapeHtml(token);
+      if (token.startsWith("$$") && token.endsWith("$$")) {
+        return _renderLatex(token.slice(2, -2), true);
+      }
+      if (token.startsWith("$") && token.endsWith("$")) {
+        return _renderLatex(token.slice(1, -1), false);
+      }
+      const citeMatch = token.match(/^\[P(\d+)-p\.?(\d+)\]$/);
+      if (citeMatch) {
+        const pid = Number(citeMatch[1]);
+        const page = Number(citeMatch[2]);
+        const label = map.has(pid) ? `${map.get(pid)} · 第 ${page} 页` : `第 ${page} 页`;
+        return `<button type="button" class="cite-jump-btn" onclick="jumpToEvidence(${pid}, ${page}, '')">${escapeHtml(label)}</button>`;
+      }
+      if (token.startsWith("`")) return `<code>${escapeHtml(token.slice(1, -1))}</code>`;
+      if (token.startsWith("**")) return `<strong>${escapeHtml(token.slice(2, -2))}</strong>`;
+      return escapeHtml(token);
+    })
+    .join("");
 }
 
 function buildComparisonNoteMarkdown(res, topicName) {
   const comp = res.experimental_comparability || {};
+  const cards = res.judgment_cards || {};
   const escapeCell = (val) => String(val || "—").replace(/\|/g, "｜").replace(/\s+/g, " ").trim().slice(0, 160);
   const tableHeader = "| 论文 | 研究问题 | 核心方法 | 创新点 | 模型架构 | 数据集 | 指标与结果 | 优势 | 局限性 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |";
   const tableRows = (res.comparison_rows || []).map(
@@ -2343,19 +2924,53 @@ function buildComparisonNoteMarkdown(res, topicName) {
       `| [P${r.paper_id}] ${escapeCell(r.paper_title)} | ${escapeCell(r.research_problem)} | ${escapeCell(r.core_method)} | ${escapeCell(r.innovation)} | ${escapeCell(r.architecture)} | ${escapeCell(r.dataset)} | ${escapeCell(r.evaluation)} | ${escapeCell(r.advantages)} | ${escapeCell(r.limitations)} |`
   );
 
+  const divLines = (cards.core_divergences || []).map((d) => {
+    const pos = (d.paper_positions || []).map((p) => `  - [P${p.paper_id}] ${p.stance}`).join("\n");
+    return `- **${d.dimension}**：${d.summary}${pos ? `\n${pos}` : ""}`;
+  });
+  const tradeoffLines = (cards.tradeoffs_and_selection || []).map(
+    (t) => `- **[P${t.paper_id}] ${t.paper_title}**｜适用：${t.best_for}｜收益：${t.gains}｜代价/局限：${t.costs}`
+  );
+  const gc = cards.gaps_and_complementarity || {};
+  const gapLines = [
+    ...(gc.common_gaps || []).map((g) => `- [共性空白] ${g}`),
+    ...(gc.complementary_opportunities || []).map((o) => `- [互补机会] ${o}`),
+  ];
+
   return [
     `> **对比专题**：${topicName || "当前专题"} · 共纳入 ${(res.comparison_rows || []).length} 篇论文`,
-    `### 实验可比性结论\n\n**${comp.is_directly_comparable ? "具备直接对比条件" : "不宜直接简单排名"}**：${comp.analysis || ""}`,
-    `### 跨论文统一语义字段对比表\n\n${tableHeader}\n${tableRows.join("\n")}`,
+    divLines.length ? `### 1. 核心分歧点\n\n${divLines.join("\n")}` : "",
+    tradeoffLines.length ? `### 2. 优劣权衡与选型建议\n\n${tradeoffLines.join("\n")}` : "",
+    `### 3. 实验可比性裁决\n\n**${comp.is_directly_comparable ? "具备直接对比条件" : "不宜直接简单排名"}**：${comp.analysis || ""}`,
+    gapLines.length ? `### 4. 共性空白与互补机会\n\n${gapLines.join("\n")}` : "",
     `### 综合综述与脉络分析\n\n${res.synthesis_markdown || ""}`,
-  ].join("\n\n");
+    `### 附：9 大统一语义字段明细对照表\n\n${tableHeader}\n${tableRows.join("\n")}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
-function runCrossComparison() {
+async function triggerMainFigureVlmAnalysis(paperId, force = false) {
+  showToast("正在调用视觉模型按需解读核心主图…");
+  const res = await apiFetch(`/api/papers/${paperId}/main-figure/analyze?force=${force ? "true" : "false"}`, {
+    method: "POST",
+  });
+  if (state.reader && state.reader.paper.id === paperId && res.paper) {
+    state.reader.paper = res.paper;
+    renderReaderStructuredSummary();
+  }
+  showToast(res.cached ? "已加载缓存的主图导读" : "主图深度导读已生成并缓存");
+}
+
+function runCrossComparison(forceRefresh = false) {
   const scope = folderAnalysisScope("compare");
   if (!scope) return;
   const focus = el("compareFocusInput").value.trim();
-  const payload = focus ? { ...scope.payload, focus_aspect: focus } : scope.payload;
+  const payload = {
+    ...scope.payload,
+    ...(focus ? { focus_aspect: focus } : {}),
+    force_refresh: Boolean(forceRefresh),
+  };
   const topicId = state.currentTopicId;
   return runResult(
     "compare",
@@ -2387,7 +3002,7 @@ function renderComparison(res, topicId = state.currentTopicId) {
       ev && ev.page
         ? `<div style="margin-top:4px;"><button class="cite-jump-btn" onclick="jumpToEvidence(${row.paper_id}, ${ev.page}, ${jsArg(ev.quote || "")})">第 ${ev.page} 页原文</button></div>`
         : "";
-    return `<div>${escapeHtml(val)}</div>${jumpBtn}`;
+    return `<div class="markdown-body">${renderMarkdown(val, true)}</div>${jumpBtn}`;
   }
 
   const rowsHtml = (res.comparison_rows || [])
@@ -2400,7 +3015,7 @@ function renderComparison(res, topicId = state.currentTopicId) {
           : `<span style="color:#94a3b8;font-size:11.5px;">未提取主图</span>`;
       return `
         <tr>
-          <td style="font-weight:700;min-width:155px;">[P${escapeHtml(r.paper_id)}] ${escapeHtml(r.paper_title)}<div style="font-size:11.5px;color:#64748b;margin-top:3px;">${escapeHtml(r.year || "")}</div></td>
+          <td style="font-weight:700;min-width:155px;">${escapeHtml(r.paper_title)}<div style="font-size:11.5px;color:#64748b;margin-top:3px;">${escapeHtml(r.year || "")}</div></td>
           <td style="width:140px;">${mfCell}</td>
           <td style="min-width:160px;">${cellWithEvidence(r, "research_problem")}</td>
           <td style="min-width:160px;">${cellWithEvidence(r, "motivation")}</td>
@@ -2416,52 +3031,174 @@ function renderComparison(res, topicId = state.currentTopicId) {
     })
     .join("");
 
+  const cards = res.judgment_cards || {};
+  const divergences = cards.core_divergences || [];
+  const tradeoffs = cards.tradeoffs_and_selection || [];
+  const gapsBlock = cards.gaps_and_complementarity || {};
+  const commonGaps = gapsBlock.common_gaps || [];
+  const compOpps = gapsBlock.complementary_opportunities || [];
+  const sharedDs = comp.shared_datasets || [];
+  const sharedMt = comp.shared_metrics || [];
+
+  const nameMap = buildPaperShortNameMap(res.comparison_rows || []);
+  const paperBadge = (pid) => escapeHtml(nameMap.get(Number(pid)) || `论文 ${pid}`);
+
+  const divergencesHtml = divergences.length
+    ? divergences
+        .map((d) => {
+          const posHtml = (d.paper_positions || [])
+            .map(
+              (p) =>
+                `<li class="judgment-pos-item"><span class="judgment-pid-badge">${paperBadge(p.paper_id)}</span><span>${renderInlineEvidenceText(p.stance, nameMap)}</span></li>`
+            )
+            .join("");
+          return `
+            <div class="judgment-subblock">
+              <div class="judgment-subhead">${escapeHtml(d.dimension)}</div>
+              <div class="judgment-summary">${renderInlineEvidenceText(d.summary, nameMap)}</div>
+              ${posHtml ? `<ul class="judgment-pos-list">${posHtml}</ul>` : ""}
+            </div>`;
+        })
+        .join("")
+    : `<p class="field-hint">暂无可提炼的跨论文分歧点。</p>`;
+
+  const tradeoffsHtml = tradeoffs.length
+    ? tradeoffs
+        .map(
+          (t) => `
+          <div class="judgment-subblock">
+            <div class="judgment-subhead">${escapeHtml(t.paper_title)}</div>
+            <div class="judgment-kv"><strong>适用场景：</strong>${renderInlineEvidenceText(t.best_for, nameMap)}</div>
+            <div class="judgment-kv"><strong>核心收益：</strong>${renderInlineEvidenceText(t.gains, nameMap)}</div>
+            <div class="judgment-kv"><strong>代价/局限：</strong>${renderInlineEvidenceText(t.costs, nameMap)}</div>
+          </div>`
+        )
+        .join("")
+    : `<p class="field-hint">暂无优劣权衡与选型建议。</p>`;
+
+  const gapsHtml = `
+    <div class="judgment-subblock">
+      <div class="judgment-subhead">共性未解局限</div>
+      ${
+        commonGaps.length
+          ? `<ul class="judgment-bullet-list">${commonGaps.map((g) => `<li>${renderInlineEvidenceText(g, nameMap)}</li>`).join("")}</ul>`
+          : `<p class="field-hint">暂未提取到共性局限。</p>`
+      }
+    </div>
+    <div class="judgment-subblock">
+      <div class="judgment-subhead">潜在互补与组合机会</div>
+      ${
+        compOpps.length
+          ? `<ul class="judgment-bullet-list">${compOpps.map((o) => `<li>${renderInlineEvidenceText(o, nameMap)}</li>`).join("")}</ul>`
+          : `<p class="field-hint">暂未发现直接互补依据。</p>`
+      }
+    </div>
+  `;
+
   return `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
-      <strong>跨论文分析结果</strong>
-      <button class="btn btn-primary btn-sm" onclick="saveGeneratedResultAsNote('${saveKey}', this)">保存为专题笔记</button>
-    </div>
-
-    ${renderCoverage(res)}
-
-    <div class="section-box">
-      <h2>实验是否可直接比较</h2>
-      <p class="tag ${comp.is_directly_comparable ? "tag-ok" : "tag-warn"}">${comp.is_directly_comparable ? "具备直接对比条件" : "不宜直接比较排名"}</p>
-      <div class="prose-text">${escapeHtml(comp.analysis || "")}</div>
-    </div>
-
-    <h2 id="comparisonMatrixTitle">逐项对比</h2>
-    <p class="field-hint">横向滚动查看完整表格。</p>
-    <div class="matrix-wrap" role="region" aria-labelledby="comparisonMatrixTitle" tabindex="0">
-      <table class="matrix-table">
-        <thead>
-          <tr>
-            <th>论文</th>
-            <th>核心主图</th>
-            <th>Research Problem<br/>研究问题</th>
-            <th>Motivation<br/>研究动机</th>
-            <th>Core Method<br/>核心方法</th>
-            <th>Innovation<br/>创新点</th>
-            <th>Architecture<br/>模型架构</th>
-            <th>Dataset<br/>数据集</th>
-            <th>Evaluation<br/>指标与实验结果</th>
-            <th>Advantages<br/>方法优势</th>
-            <th>Limitations<br/>局限性</th>
-          </tr>
-        </thead>
-        <tbody>${rowsHtml || `<tr><td colspan="11" style="text-align:center;">暂无对比数据</td></tr>`}</tbody>
-      </table>
-    </div>
-
-    <div class="panel-card">
-      <div class="panel-card-header"><h2>对比综述</h2></div>
-      <div class="panel-card-body">
-        <div class="markdown-body">${renderMarkdown(res.synthesis_markdown, true)}</div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>跨论文分析结论（基于 9 大语义字段推理生成）</strong>
+        ${res.cached ? `<span class="drawer-pill muted">已命中缓存 · 秒开</span>` : ""}
+      </div>
+      <div class="action-group">
+        <button class="btn btn-sm" onclick="runCrossComparison(true)">重新生成</button>
+        <button class="btn btn-primary btn-sm" onclick="saveGeneratedResultAsNote('${saveKey}', this)">保存为专题笔记</button>
       </div>
     </div>
 
-    <h2>原文出处</h2>
-    ${renderCitationCards(res.citations)}
+    <div class="judgment-grid">
+      <section class="judgment-card">
+        <div class="judgment-card-head">
+          <span class="judgment-card-num">1</span>
+          <h3>核心分歧点</h3>
+        </div>
+        <div class="judgment-card-body">${divergencesHtml}</div>
+      </section>
+
+      <section class="judgment-card">
+        <div class="judgment-card-head">
+          <span class="judgment-card-num">2</span>
+          <h3>优劣权衡与选型建议</h3>
+        </div>
+        <div class="judgment-card-body">${tradeoffsHtml}</div>
+      </section>
+
+      <section class="judgment-card">
+        <div class="judgment-card-head">
+          <span class="judgment-card-num">3</span>
+          <h3>实验公平性与可比性裁决</h3>
+        </div>
+        <div class="judgment-card-body">
+          <p class="tag ${comp.is_directly_comparable ? "tag-ok" : "tag-warn"}" style="margin-top:0;">${comp.is_directly_comparable ? "具备直接对比条件" : "不宜直接比较排名"}</p>
+          ${
+            sharedDs.length || sharedMt.length
+              ? `<div class="drawer-badge-row" style="margin:6px 0 8px;">
+                  ${sharedDs.map((d) => `<span class="drawer-pill">共同数据集：${escapeHtml(d)}</span>`).join("")}
+                  ${sharedMt.map((m) => `<span class="drawer-pill muted">共同指标：${escapeHtml(m)}</span>`).join("")}
+                </div>`
+              : ""
+          }
+          <div class="prose-text">${renderInlineEvidenceText(comp.analysis || "")}</div>
+        </div>
+      </section>
+
+      <section class="judgment-card">
+        <div class="judgment-card-head">
+          <span class="judgment-card-num">4</span>
+          <h3>共性空白与互补机会</h3>
+        </div>
+        <div class="judgment-card-body">${gapsHtml}</div>
+      </section>
+    </div>
+
+    <div class="panel-card">
+      <div class="panel-card-header"><h2>深度对比综述</h2></div>
+      <div class="panel-card-body">
+        <div class="markdown-body">${renderMarkdown(
+          String(res.synthesis_markdown || "").replace(/^\s*本次目标共\s*\d+\s*篇论文[^。\n]*纳入[^。\n]*[。.]?\s*/m, ""),
+          true
+        )}</div>
+      </div>
+    </div>
+
+    <details class="matrix-collapsible">
+      <summary id="comparisonMatrixTitle">
+        <span>展开 9 大统一语义字段原始明细对照表（含核心主图 · ${(res.comparison_rows || []).length} 篇，供核对证据与溯源）</span>
+      </summary>
+      <div class="matrix-collapsible-body">
+        <p class="field-hint" style="margin-top:0;">此表为上方对比判断的底层字段依据，支持横向滚动查看与点击跳转原文页码。</p>
+        <div class="matrix-wrap" role="region" aria-labelledby="comparisonMatrixTitle" tabindex="0">
+          <table class="matrix-table">
+            <thead>
+              <tr>
+                <th>论文</th>
+                <th>核心主图</th>
+                <th>研究问题</th>
+                <th>研究动机</th>
+                <th>核心方法</th>
+                <th>创新点</th>
+                <th>模型架构</th>
+                <th>数据集</th>
+                <th>指标与实验结果</th>
+                <th>方法优势</th>
+                <th>局限性</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml || `<tr><td colspan="11" style="text-align:center;">暂无对比数据</td></tr>`}</tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+
+    ${
+      (res.citations || []).length
+        ? `<details class="qa-citations-drawer">
+            <summary>查看原文出处 (${res.citations.length})</summary>
+            <div style="margin-top:8px;">${renderCitationCards(res.citations)}</div>
+          </details>`
+        : ""
+    }
   `;
 }
 
@@ -2617,22 +3354,8 @@ function renderReaderNotesPane() {
         ${n.selected_text ? `<div class="semantic-quote" style="margin-bottom:10px;"><strong>关联选区原文：</strong>${escapeHtml(n.selected_text)}</div>` : ""}
         <div class="form-stack">
           <div class="form-field">
-            <label for="readerNoteTitleInput">笔记标题</label>
-            <input id="readerNoteTitleInput" type="text" placeholder="输入简明标题（留空将自动从内容提取）" value="${escapeHtml(curTitle)}" />
-          </div>
-          <div style="display:grid;grid-template-columns:110px 1fr;gap:8px;">
-            <div class="form-field">
-              <label for="readerNotePageInput">关联页码</label>
-              <input id="readerNotePageInput" type="number" min="1" max="${state.reader.paper.page_count}" placeholder="可选" value="${escapeHtml(curPage)}" />
-            </div>
-            <div class="form-field">
-              <label for="readerNoteTagsInput">标签（逗号分隔）</label>
-              <input id="readerNoteTagsInput" type="text" placeholder="例如：核心方法, 公式推导, 待验证" value="${escapeHtml(curTags)}" />
-            </div>
-          </div>
-          <div class="form-field">
             <div class="md-editor-toolbar">
-              <label for="readerNoteMdInput">个人批注与笔记正文（支持 Markdown）</label>
+              <label for="readerNoteMdInput">写下你的想法与批注（自动绑定第 ${escapeHtml(curPage || state.reader.page || 1)} 页）</label>
               <div class="mode-switch">
                 <button type="button" class="mode-btn ${!isPreview ? "active" : ""}" onclick="switchReaderNoteEditorTab('edit')">编辑</button>
                 <button type="button" class="mode-btn ${isPreview ? "active" : ""}" onclick="switchReaderNoteEditorTab('preview')">预览</button>
@@ -2641,9 +3364,28 @@ function renderReaderNotesPane() {
             ${
               isPreview
                 ? `<div class="note-md-preview markdown-body">${renderMarkdown(curMd, true) || '<span class="field-hint">暂无内容</span>'}</div>`
-                : `<textarea id="readerNoteMdInput" class="note-md-textarea" rows="6" placeholder="使用 Markdown 记录你的推导、批注、疑问或研究想法…">${escapeHtml(curMd)}</textarea>`
+                : `<textarea id="readerNoteMdInput" class="note-md-textarea" rows="6" placeholder="直接记录你的理解、疑问或推导（支持 Markdown 与 LaTeX 公式）…">${escapeHtml(curMd)}</textarea>`
             }
           </div>
+          <details class="note-optional-fields" ${curTitle || curTags ? "open" : ""}>
+            <summary>更多属性（自定义标题、页码、标签 · 可选）</summary>
+            <div class="note-optional-body">
+              <div class="form-field">
+                <label for="readerNoteTitleInput">自定义标题（留空将自动从正文首行提取）</label>
+                <input id="readerNoteTitleInput" type="text" placeholder="留空自动生成" value="${escapeHtml(curTitle)}" />
+              </div>
+              <div style="display:grid;grid-template-columns:110px 1fr;gap:8px;">
+                <div class="form-field">
+                  <label for="readerNotePageInput">关联页码</label>
+                  <input id="readerNotePageInput" type="number" min="1" max="${state.reader.paper.page_count}" placeholder="可选" value="${escapeHtml(curPage)}" />
+                </div>
+                <div class="form-field">
+                  <label for="readerNoteTagsInput">标签（逗号分隔）</label>
+                  <input id="readerNoteTagsInput" type="text" placeholder="例如：核心方法, 待验证" value="${escapeHtml(curTags)}" />
+                </div>
+              </div>
+            </div>
+          </details>
           <div class="action-group" style="justify-content:flex-end;">
             <button type="button" class="btn btn-sm" onclick="cancelReaderNoteEdit()">取消</button>
             <button type="button" class="btn btn-sm btn-primary" onclick="saveReaderNoteForm(this)">保存笔记</button>
@@ -2957,49 +3699,23 @@ function renderGlobalNotesStage() {
       .map((t) => `<option value="${t.id}" ${String(t.id) === curTopicId ? "selected" : ""}>${escapeHtml(t.name)}</option>`)
       .join("");
     const paperOpts = (state.allPapersCache || [])
-      .map((p) => `<option value="${p.id}" ${String(p.id) === curPaperId ? "selected" : ""}>[P${p.id}] ${escapeHtml(p.title.slice(0, 60))}</option>`)
+      .map((p) => `<option value="${p.id}" ${String(p.id) === curPaperId ? "selected" : ""}>${escapeHtml(p.title.slice(0, 60))}</option>`)
       .join("");
 
     detailPane.innerHTML = `
       <div class="note-detail-header">
         <strong>${ed.mode === "create" ? "新建个人笔记" : "编辑笔记"}</strong>
-        <button class="text-link-btn" onclick="closeGlobalNoteDetail()">关闭</button>
+        <button class="icon-close-btn" title="关闭" aria-label="关闭" onclick="closeGlobalNoteDetail()">×</button>
       </div>
       <div class="note-detail-body">
         <div class="form-stack">
           <div class="form-field">
-            <label for="globalNoteTitleInput">标题</label>
-            <input id="globalNoteTitleInput" type="text" placeholder="例如：GRPO 的核心优化机制" value="${escapeHtml(curTitle)}" />
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-            <div class="form-field">
-              <label for="globalNoteTopicSelect">所属研究专题</label>
-              <select id="globalNoteTopicSelect">
-                <option value="">全局笔记</option>
-                ${topicOpts}
-              </select>
-            </div>
-            <div class="form-field">
-              <label for="globalNoteTagsInput">标签（逗号分隔）</label>
-              <input id="globalNoteTagsInput" type="text" placeholder="例如：优势估计, 阅读思考" value="${escapeHtml(curTags)}" />
-            </div>
-          </div>
-          <div style="display:grid;grid-template-columns:1fr 100px;gap:10px;">
-            <div class="form-field">
-              <label for="globalNotePaperSelect">关联论文（可选）</label>
-              <select id="globalNotePaperSelect">
-                <option value="">不绑定单篇论文</option>
-                ${paperOpts}
-              </select>
-            </div>
-            <div class="form-field">
-              <label for="globalNotePageInput">原文页码</label>
-              <input id="globalNotePageInput" type="number" min="1" placeholder="页码" value="${escapeHtml(curPage)}" />
-            </div>
+            <label for="globalNoteTitleInput">标题（可选，留空自动提取）</label>
+            <input id="globalNoteTitleInput" type="text" placeholder="例如：Agentic Memory 灵感记录" value="${escapeHtml(curTitle)}" />
           </div>
           <div class="form-field">
             <div class="md-editor-toolbar">
-              <label for="globalNoteMdInput">Markdown 正文</label>
+              <label for="globalNoteMdInput">笔记正文</label>
               <div class="mode-switch">
                 <button type="button" class="mode-btn ${!isPreview ? "active" : ""}" onclick="switchGlobalNoteEditorTab('edit')">编辑</button>
                 <button type="button" class="mode-btn ${isPreview ? "active" : ""}" onclick="switchGlobalNoteEditorTab('preview')">预览</button>
@@ -3008,9 +3724,40 @@ function renderGlobalNotesStage() {
             ${
               isPreview
                 ? `<div class="note-md-preview markdown-body">${renderMarkdown(curMd, true) || '<span class="field-hint">暂无内容</span>'}</div>`
-                : `<textarea id="globalNoteMdInput" class="note-md-textarea" rows="12" placeholder="支持标题、列表、引用、代码块与表格…">${escapeHtml(curMd)}</textarea>`
+                : `<textarea id="globalNoteMdInput" class="note-md-textarea" rows="12" placeholder="直接写下你的想法、总结或对比心得（支持 Markdown 与 LaTeX 公式）…">${escapeHtml(curMd)}</textarea>`
             }
           </div>
+          <details class="note-optional-fields" ${curPaperId || curTags ? "open" : ""}>
+            <summary>关联专题、论文与标签（可选）</summary>
+            <div class="note-optional-body">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                <div class="form-field">
+                  <label for="globalNoteTopicSelect">所属研究专题</label>
+                  <select id="globalNoteTopicSelect">
+                    <option value="">全局笔记</option>
+                    ${topicOpts}
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="globalNoteTagsInput">标签（逗号分隔）</label>
+                  <input id="globalNoteTagsInput" type="text" placeholder="例如：阅读思考, 待验证" value="${escapeHtml(curTags)}" />
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 100px;gap:10px;">
+                <div class="form-field">
+                  <label for="globalNotePaperSelect">关联论文</label>
+                  <select id="globalNotePaperSelect">
+                    <option value="">不绑定单篇论文</option>
+                    ${paperOpts}
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label for="globalNotePageInput">原文页码</label>
+                  <input id="globalNotePageInput" type="number" min="1" placeholder="页码" value="${escapeHtml(curPage)}" />
+                </div>
+              </div>
+            </div>
+          </details>
           <div class="action-group" style="justify-content:flex-end;">
             <button type="button" class="btn" onclick="${ed.mode === "edit" ? `selectGlobalNote(${n.id})` : "closeGlobalNoteDetail()"}">取消</button>
             <button type="button" class="btn btn-primary" onclick="saveGlobalNoteForm(this)">保存笔记</button>
@@ -3029,7 +3776,7 @@ function renderGlobalNotesStage() {
             ${activeNote.linked_papers
               .map(
                 (lp) =>
-                  `<button class="cite-jump-btn" onclick="jumpToEvidence(${lp.id}, ${activeNote.paper_id === lp.id && activeNote.page_num ? activeNote.page_num : 1}, ${jsArg(activeNote.selected_text || "")})">[P${lp.id}] ${escapeHtml(lp.title.slice(0, 42))}${activeNote.paper_id === lp.id && activeNote.page_num ? ` · 第 ${activeNote.page_num} 页` : ""}</button>`
+                  `<button class="cite-jump-btn" onclick="jumpToEvidence(${lp.id}, ${activeNote.paper_id === lp.id && activeNote.page_num ? activeNote.page_num : 1}, ${jsArg(activeNote.selected_text || "")})">${escapeHtml(lp.title.slice(0, 42))}${activeNote.paper_id === lp.id && activeNote.page_num ? ` · 第 ${activeNote.page_num} 页` : ""}</button>`
               )
               .join("")}
           </div>
@@ -3042,7 +3789,7 @@ function renderGlobalNotesStage() {
       <div class="action-group">
         <button class="btn btn-sm" onclick="startEditGlobalNote(${activeNote.id})">编辑</button>
         <button class="btn btn-sm btn-danger-text" onclick="deleteGlobalNoteById(${activeNote.id}, this)">删除</button>
-        <button class="text-link-btn" onclick="closeGlobalNoteDetail()">收起</button>
+        <button class="icon-close-btn" title="关闭详情" aria-label="关闭详情" onclick="closeGlobalNoteDetail()">×</button>
       </div>
     </div>
     <div class="note-detail-body">
@@ -3201,12 +3948,32 @@ window.addEventListener("DOMContentLoaded", () => {
   initPdfSelectionInteractions();
   initializeLibrary();
   refreshApiSettings().catch((err) => {
-    el("apiStatusText").textContent = "无法读取 API 状态";
     showToast(`无法读取 API 状态：${err.message}`);
   });
-  document.addEventListener("selectionchange", () => {
-    const button = el("usePageSelection");
-    if (button) button.disabled = !readerSourceSelection();
+  document.querySelectorAll("dialog.modal-backdrop").forEach((dialog) => {
+    dialog.addEventListener("click", (e) => {
+      if (e.target === dialog) dialog.close();
+    });
+  });
+  document.addEventListener("click", (e) => {
+    const menu = el("topicManageMenu");
+    if (menu?.open && !menu.contains(e.target)) menu.open = false;
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!state.reader || document.querySelector("dialog[open]")) return;
+    if (e.key === "Escape" && state.reader.mode === "rect") {
+      setPdfViewMode("text");
+      return;
+    }
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select" || document.activeElement?.isContentEditable) return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      changeReaderPage(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      changeReaderPage(1);
+    }
   });
   el("selectionTranslateInput").addEventListener("input", () => {
     if (!state.reader) return;
