@@ -45,10 +45,11 @@ class AppSettings:
     dashscope_api_key: str = ""
     openai_base_url: str = "https://llm-lfb9k38zo9uqwied.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
     vlm_model_name: str = "deepseek-v4.1-flash-1017"
-    llm_model_name: str = "deepseek-v4.1-flash-1017"
+    llm_model_name: str = "deepseek-v4.1-flash-1214"
     dashscope_base_http_api_url: str = "https://llm-lfb9k38zo9uqwied.cn-beijing.maas.aliyuncs.com/api/v1"
     embedding_model_name: str = "qwen3.7-text-embedding"
-    max_vlm_pages_per_paper: int = 15
+    max_vlm_pages_per_paper: int = 0
+    smart_vlm_key_pages: int = 0
     pdf_render_dpi: int = 150
     main_figure_dpi: int = 220
     storage_dir: Path = BASE_DIR / "storage"
@@ -70,6 +71,13 @@ class AppSettings:
     def main_figure_dir(self) -> Path:
         """单独保存每篇论文核心主图的独立文件夹。"""
         path = self.storage_dir / "main_figures"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def crop_img_dir(self) -> Path:
+        """保存用户在 PDF 阅读器中矩形框选裁剪区域的文件夹。"""
+        path = self.storage_dir / "crops"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -125,13 +133,14 @@ def load_settings_from_env() -> AppSettings:
             "https://llm-lfb9k38zo9uqwied.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
         ).strip(),
         vlm_model_name=os.getenv("VLM_MODEL_NAME", "deepseek-v4.1-flash-1017").strip(),
-        llm_model_name=os.getenv("LLM_MODEL_NAME", "deepseek-v4.1-flash-1017").strip(),
+        llm_model_name=os.getenv("LLM_MODEL_NAME", "deepseek-v4.1-flash-1214").strip(),
         dashscope_base_http_api_url=os.getenv(
             "DASHSCOPE_BASE_HTTP_API_URL",
             "https://llm-lfb9k38zo9uqwied.cn-beijing.maas.aliyuncs.com/api/v1",
         ).strip(),
         embedding_model_name=os.getenv("EMBEDDING_MODEL_NAME", "qwen3.7-text-embedding").strip(),
-        max_vlm_pages_per_paper=int(os.getenv("MAX_VLM_PAGES_PER_PAPER", "15")),
+        max_vlm_pages_per_paper=int(os.getenv("MAX_VLM_PAGES_PER_PAPER", "0")),
+        smart_vlm_key_pages=int(os.getenv("SMART_VLM_KEY_PAGES", "0")),
         pdf_render_dpi=int(os.getenv("PDF_RENDER_DPI", "150")),
         main_figure_dpi=int(os.getenv("MAIN_FIGURE_DPI", "220")),
         storage_dir=storage_dir,

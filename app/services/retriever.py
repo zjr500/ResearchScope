@@ -17,15 +17,56 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+_ZH_EN_ACADEMIC_MAP: dict[str, tuple[str, ...]] = {
+    "方法": ("method", "approach", "algorithm", "framework"),
+    "架构": ("architecture", "module", "component", "pipeline"),
+    "模型": ("model", "backbone", "policy", "network"),
+    "公式": ("equation", "formula", "objective", "loss", "reward"),
+    "推导": ("derivation", "proof", "objective", "gradient"),
+    "实验": ("experiment", "evaluation", "result", "table"),
+    "数据集": ("dataset", "benchmark", "corpus", "split"),
+    "基准": ("benchmark", "dataset", "task"),
+    "指标": ("metric", "accuracy", "score", "f1", "bleu"),
+    "消融": ("ablation", "variant", "component"),
+    "局限": ("limitation", "drawback", "challenge", "overhead"),
+    "优势": ("advantage", "outperform", "efficiency", "gain"),
+    "创新": ("contribution", "novel", "innovation", "propose"),
+    "动机": ("motivation", "bottleneck", "issue", "problem"),
+    "记忆": ("memory", "ltm", "stm", "context", "buffer"),
+    "强化学习": ("reinforcement", "rl", "grpo", "ppo", "reward", "policy"),
+    "训练": ("training", "train", "optimization", "stage", "rollout"),
+    "检索": ("retrieval", "retrieve", "search", "index", "rag"),
+    "注意力": ("attention", "transformer", "self-attention"),
+    "对比": ("comparison", "baseline", "compare", "outperform"),
+    "基线": ("baseline", "comparison"),
+    "复杂度": ("complexity", "latency", "cost", "token", "overhead"),
+    "开销": ("overhead", "cost", "token", "latency", "compute"),
+}
+
+
 def lexical_overlap_score(query: str, content: str) -> float:
-    q_tokens = set(re.findall(r"[a-z0-9_]{2,}|[\u4e00-\u9fff]{2,}", query.lower()))
+    q_low = query.lower()
+    q_tokens = set(re.findall(r"[a-z0-9_\-]{2,}|[\u4e00-\u9fff]{2,}", q_low))
     if not q_tokens:
-        q_tokens = set(re.findall(r"[\u4e00-\u9fff]|[a-z0-9]+", query.lower()))
+        q_tokens = set(re.findall(r"[\u4e00-\u9fff]|[a-z0-9]+", q_low))
     if not q_tokens:
         return 0.0
+
+    # 中问英时，补充常见中文学术词对应的英文词元，避免跨语言词法得分归零
+    expanded_en: set[str] = set()
+    for zh_term, en_terms in _ZH_EN_ACADEMIC_MAP.items():
+        if zh_term in q_low:
+            expanded_en.update(en_terms)
+
     c_lower = content.lower()
-    hits = sum(1 for tok in q_tokens if tok in c_lower)
-    return hits / len(q_tokens)
+    base_hits = sum(1 for tok in q_tokens if tok in c_lower)
+    base_score = base_hits / len(q_tokens)
+
+    if expanded_en:
+        en_hits = sum(1 for tok in expanded_en if tok in c_lower)
+        en_score = min(1.0, en_hits / max(2, min(len(expanded_en), 6)))
+        return max(base_score, 0.75 * en_score)
+    return base_score
 
 
 def resolve_scope_papers(
@@ -161,6 +202,7 @@ def retrieve_scoped_chunks(
                 "paper_id": int(r["paper_id"]),
                 "paper_title": r["paper_title"],
                 "page_num": int(r["page_num"]),
+                "chunk_index": int(r["chunk_index"]),
                 "chunk_type": r["chunk_type"],
                 "section": r["section"],
                 "content": r["content"],
@@ -170,8 +212,33 @@ def retrieve_scoped_chunks(
 
     scored.sort(key=lambda x: x["score"], reverse=True)
 
+    # 构建同页邻块索引，便于为最终召回的高分片段自动带回前后相邻段落上下文（解决 650 字截断算法/表格问题）
+    chunks_by_paper_page_idx: dict[tuple[int, int, int], dict[str, Any]] = {}
+    for r in rows:
+        chunks_by_paper_page_idx[(int(r["paper_id"]), int(r["page_num"]), int(r["chunk_index"]))] = {
+            "section": r["section"] or "",
+            "content": r["content"] or "",
+        }
+
+    def _enrich_with_neighbors(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        enriched: list[dict[str, Any]] = []
+        for it in items:
+            pid, pno, cidx = it["paper_id"], it["page_num"], it.get("chunk_index", -1)
+            cur_sec = it.get("section") or ""
+            parts = []
+            prev_blk = chunks_by_paper_page_idx.get((pid, pno, cidx - 1))
+            if prev_blk and prev_blk["section"] == cur_sec and prev_blk["content"]:
+                parts.append(prev_blk["content"][-320:])
+            parts.append(it["content"])
+            next_blk = chunks_by_paper_page_idx.get((pid, pno, cidx + 1))
+            if next_blk and next_blk["section"] == cur_sec and next_blk["content"]:
+                parts.append(next_blk["content"][:360])
+            merged = "\n".join(parts)
+            enriched.append({**it, "content": merged[:1250]})
+        return enriched
+
     if not ensure_multi_paper_diversity or len(paper_ids) <= 1:
-        return scored[:top_k]
+        return _enrich_with_neighbors(scored[:top_k])
 
     # 多篇多样性保障：优先从每篇目标论文取最高分 1 块，再按全局高分补齐至 max(top_k, len(paper_ids))
     selected: list[dict[str, Any]] = []
@@ -194,4 +261,4 @@ def retrieve_scoped_chunks(
             seen_chunk_ids.add(item["chunk_id"])
 
     selected.sort(key=lambda x: x["score"], reverse=True)
-    return selected
+    return _enrich_with_neighbors(selected)
